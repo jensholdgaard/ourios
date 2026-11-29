@@ -327,11 +327,13 @@ A querier without `querier.tail` reads no tail. One whose store holds a
 replicated layout then refuses to start, naming the missing section,
 rather than answer every query without the acknowledged records not yet
 in the store (B14, B17). The layout can appear after the querier
-starts, written by the first replicated receiver (§6.1), so a querier
-without the section looks for it again before a query it answers,
-keeping an absent result for at most 10 seconds. Once the layout
-appears, every query fails naming the missing section, until the
-querier restarts with it.
+starts, written by the first replicated receiver (§6.1), and an export
+can be acknowledged right after, so a querier without the section
+checks again that no layout exists before every query it answers,
+caching no absence: one small read per query, which a cached absence
+would trade for a window in which an acknowledged record is silently
+missing. Once the layout appears, every query fails naming the missing
+section, until the querier restarts with it.
 
 ## 4. Background — the Rust replication ecosystem
 

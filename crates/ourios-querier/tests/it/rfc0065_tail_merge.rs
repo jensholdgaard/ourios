@@ -69,6 +69,8 @@ struct FakeTail {
     unavailable: bool,
     /// Returns every tenant's rows, as a defective source would.
     leaks: bool,
+    /// Pages returned as they are, after those built from `rows`.
+    raw_pages: Vec<Vec<u8>>,
     cuts: AtomicUsize,
     reads: AtomicUsize,
 }
@@ -118,11 +120,12 @@ impl TailSource for FakeTail {
                 .filter(|r| self.leaks || r.tenant_id == *tenant)
                 .cloned()
                 .collect();
-            let pages = if rows.is_empty() {
+            let mut pages = if rows.is_empty() {
                 Vec::new()
             } else {
                 vec![ourios_parquet::ipc::encode(&rows).expect("encode page")]
             };
+            pages.extend(self.raw_pages.iter().cloned());
             Ok(TailRead {
                 published: late_key.iter().cloned().collect(),
                 pages,
@@ -319,4 +322,81 @@ async fn tail_rows_keep_tenancy_and_masking() {
             .expect("key kept");
         assert!(secret.value.is_none(), "masked as in Parquet");
     }
+}
+
+/// `batch` as one Arrow IPC stream page.
+fn ipc_page(batch: &datafusion::arrow::record_batch::RecordBatch) -> Vec<u8> {
+    let mut page = Vec::new();
+    let mut writer =
+        datafusion::arrow::ipc::writer::StreamWriter::try_new(&mut page, &batch.schema())
+            .expect("writer");
+    writer.write(batch).expect("write");
+    writer.finish().expect("finish");
+    drop(writer);
+    page
+}
+
+/// RFC 0069 §3.2 on the tail: a tail row with a cell that does not decode
+/// is degraded when its row is returned, as a file's row is: its attributes
+/// become the reserved attribute, its non-UTF-8 body comes back lossy, and
+/// both are counted. A count over it does not fail.
+#[tokio::test]
+async fn a_tail_row_with_an_undecodable_cell_degrades_as_a_files_does() {
+    use crate::rfc0069_fixture as fixture;
+    use ourios_miner::reconstruct::Reconstruction;
+    use ourios_parquet::columns;
+
+    let rows: Vec<MinedRecord> = (0..3)
+        .map(|i| MinedRecord {
+            ingest_position: Some(IngestPosition {
+                group: LOG,
+                seq: i,
+                index: 0,
+            }),
+            ..fixture::record(i)
+        })
+        .collect();
+    let batch = ourios_parquet::mined_records_to_batch(&rows).expect("batch");
+    let batch = fixture::corrupt(
+        &batch,
+        columns::ATTRIBUTES,
+        1,
+        fixture::BAD_ATTRIBUTES.as_bytes(),
+    );
+    let batch = fixture::corrupt(&batch, columns::BODY, 2, fixture::NOT_UTF8);
+    let tail = FakeTail {
+        raw_pages: vec![ipc_page(&batch)],
+        ..FakeTail::default()
+    };
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let querier = Querier::new(bucket.path()).with_tail(Arc::new(tail));
+
+    let count = run(&querier, "true | count", None).await.expect("count");
+    let rows = run(&querier, "true | limit 10", None).await.expect("rows");
+
+    assert_eq!(count.aggregate.expect("count")[0].count, 3);
+    let at = |i: u64| {
+        rows.records
+            .iter()
+            .find(|row| row.time_unix_nano == fixture::TS0 + i)
+            .expect("row")
+    };
+    assert_eq!(
+        at(1).attributes,
+        vec![fixture::kv(
+            ourios_semconv::OURIOS_ATTRIBUTE_UNDECODABLE,
+            fixture::BAD_ATTRIBUTES
+        )]
+    );
+    assert_eq!(
+        at(2).body,
+        LogBody::Rendered {
+            line: String::from_utf8_lossy(fixture::NOT_UTF8)
+                .into_owned()
+                .into_bytes(),
+            reconstruction: Reconstruction::RetainedLossy,
+        }
+    );
+    let cells = rows.stats.undecodable_cells;
+    assert_eq!((cells.attributes, cells.body), (1, 1));
 }

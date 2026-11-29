@@ -21,9 +21,8 @@ use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::functions_window::expr_fn::row_number;
 use datafusion::logical_expr::{Expr, ExprFunctionExt, cast, lit};
 use datafusion::prelude::SessionContext;
-use ourios_core::record::MinedRecord;
 use ourios_core::tenant::TenantId;
-use ourios_parquet::{PromotedAttributes, ShapeValidation, columns};
+use ourios_parquet::{PromotedAttributes, columns};
 
 use crate::{QueryError, file_set};
 
@@ -93,27 +92,25 @@ pub enum TailError {
 }
 
 /// The tail rows of `read` as batches in the scan's schema: the record
-/// files' columns, the promoted columns of `promoted`, and the ingest
-/// position columns, so they union with the Parquet listing by name.
+/// files' columns as stored, the promoted columns of `promoted`, and the
+/// ingest position columns, so they union with the Parquet listing by name.
+/// A cell that does not decode is kept as stored, so the scan degrades it as
+/// it would a file's (RFC 0069 §3.2) rather than fail the query.
 pub(crate) fn batches(
     read: &TailRead,
     promoted: &PromotedAttributes,
 ) -> Result<Vec<RecordBatch>, QueryError> {
-    let mut records: Vec<MinedRecord> = Vec::new();
+    let mut batches = Vec::new();
     for page in &read.pages {
         for batch in ourios_parquet::ipc::decode(page).map_err(storage)? {
-            records.extend(
-                ourios_parquet::batch_to_mined_records(&batch, 0, ShapeValidation::Enforce)
-                    .map_err(storage)?,
-            );
+            if batch.num_rows() > 0 {
+                batches.push(
+                    ourios_parquet::with_promoted_columns(&batch, promoted).map_err(storage)?,
+                );
+            }
         }
     }
-    if records.is_empty() {
-        return Ok(Vec::new());
-    }
-    let batch = ourios_parquet::mined_records_to_batch_with_promoted(&records, promoted)
-        .map_err(storage)?;
-    Ok(vec![batch])
+    Ok(batches)
 }
 
 fn storage(error: impl fmt::Display) -> QueryError {

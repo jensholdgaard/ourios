@@ -78,6 +78,7 @@ pub use reader::{
 pub use record_batch::{
     BatchError, IngestColumns, mined_records_to_batch, mined_records_to_batch_with_promoted,
 };
+pub use row::{ReprojectError, with_promoted_columns};
 pub use store::{
     Caller, DelimitedListing, ListedObject, QueryPhase, S3Config, Store, StoreConfig, StoreError,
     Suffix,

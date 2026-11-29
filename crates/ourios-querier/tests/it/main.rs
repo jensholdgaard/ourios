@@ -48,6 +48,7 @@ mod rfc0047_visibility;
 mod rfc0050_read_path;
 #[cfg(feature = "testing")]
 mod rfc0060_refresh;
+mod rfc0065_tail_merge;
 mod rfc0069_3_degraded_query;
 mod rfc0069_6_masked_query;
 mod rfc0069_7_predicate_guard;

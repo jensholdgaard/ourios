@@ -312,6 +312,9 @@ pub enum QueryError {
     /// §3.4 masking — a filter or aggregation on a content column). Names
     /// the column: it is configuration, not data.
     Forbidden { column: String },
+    /// A group the tenant is in has a tail that cannot be read (RFC 0065
+    /// §6.7). The query fails rather than return fewer records.
+    TailUnavailable { group: u32 },
 }
 
 impl std::fmt::Display for QueryError {
@@ -325,6 +328,9 @@ impl std::fmt::Display for QueryError {
             Self::Storage { .. } => write!(f, "failed to read storage"),
             Self::Forbidden { column } => {
                 write!(f, "column `{column}` is not readable by this principal")
+            }
+            Self::TailUnavailable { group } => {
+                write!(f, "the tail of group {group} cannot be read")
             }
         }
     }

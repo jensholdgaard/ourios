@@ -378,9 +378,6 @@ struct CollectedRecords {
     /// stats ([`QueryOptions::elide_count_scan`]).
     scan: QueryStats,
     registry_bytes_read: u64,
-    /// Template-map bytes this pass fetched itself acquiring lazily; `0`
-    /// when it reused a compile-time acquisition or joined another query's.
-    map_fetched: u64,
 }
 
 /// How many times [`Querier::execute`] resolves and scans before a read error
@@ -428,11 +425,15 @@ fn rendered(
     if templates.is_empty() {
         return LogRow::from_records(mined, registry);
     }
-    let used: TemplateRegistry = mined
-        .iter()
-        .map(|record| (record.template_id, record.template_version))
-        .filter_map(|key| registry.get(&key).map(|tokens| (key, tokens.clone())))
-        .collect();
+    let mut used = TemplateRegistry::new();
+    for record in mined {
+        let key = (record.template_id, record.template_version);
+        if let (Some(tokens), std::collections::hash_map::Entry::Vacant(slot)) =
+            (registry.get(&key), used.entry(key))
+        {
+            slot.insert(tokens.clone());
+        }
+    }
     LogRow::from_records(mined, &tail::registry_with(&used, templates))
 }
 
@@ -1046,7 +1047,7 @@ impl Querier {
                     aggregate: None,
                     materialize_bytes_read: collected.scan.bytes_read,
                     registry_bytes_read: collected.registry_bytes_read,
-                    bytes_fetched: collected.map_fetched,
+                    bytes_fetched: 0,
                 });
             }
             early = Some(collected);
@@ -1084,7 +1085,7 @@ impl Querier {
             aggregate: None,
             materialize_bytes_read: collected.scan.bytes_read,
             registry_bytes_read: collected.registry_bytes_read,
-            bytes_fetched: collected.map_fetched,
+            bytes_fetched: 0,
         })
     }
 
@@ -1178,6 +1179,7 @@ impl Querier {
         // stay out of `QueryStats` so the B1 pruned fraction keeps its
         // count-scan-only meaning — except under count-scan elision, where
         // they *are* the count-scan counts (see `QueryOptions`).
+        let counter = crate::fetch_count::counter_of(&task_ctx);
         let (batches, scan) = execute_plan(limited, task_ctx).await?;
         // The single RFC 0005 decode path (RFC 0021 §3.1 / RFC0021.4):
         // `ShapeValidation::Skip` because `render_log_body` handles every
@@ -1210,21 +1212,7 @@ impl Querier {
                 });
             }
         }
-        // The single per-query template-map acquisition, measured
-        // (RFC 0031 §3.6 / RFC 0033): reuse the compile-time alias fold's
-        // map when the query already acquired one, else resolve through
-        // the per-tenant single-flight (`map_flight`).
-        // A reused compile-time acquisition was already counted by `execute`.
-        let (acquired, map_fetched) = if let Some(acquired) = acquired {
-            (acquired, 0)
-        } else {
-            let acquired = self
-                .template_maps
-                .acquire_fetched(&self.backend, tenant, template_map::AcquireTrigger::Query)
-                .await?;
-            let fetched = acquired.fetched;
-            (acquired, fetched)
-        };
+        let acquired = self.rendering_map(tenant, acquired, counter).await?;
         // The batch constructor memoises per-(id, version) work — one lookup
         // + one formatted string per distinct template, not per row.
         let mut records = rendered(mined, acquired.map.registry(), &templates);
@@ -1236,8 +1224,32 @@ impl Querier {
                 ..scan
             },
             registry_bytes_read: acquired.bytes,
-            map_fetched,
         })
+    }
+
+    /// The single per-query template-map acquisition, measured (RFC 0031
+    /// §3.6 / RFC 0033): the compile-time alias fold's map when the query
+    /// already acquired one, else one resolved through the per-tenant
+    /// single-flight (`map_flight`). A reused acquisition was already counted
+    /// by `execute`; a new one counts toward the session's `counter` at once,
+    /// so a count scan's stale-file retry after it still reports its bytes.
+    async fn rendering_map(
+        &self,
+        tenant: &TenantId,
+        acquired: Option<map_flight::MapAcquisition>,
+        counter: Option<Arc<fetch_count::FetchCounter>>,
+    ) -> Result<map_flight::MapAcquisition, QueryError> {
+        if let Some(acquired) = acquired {
+            return Ok(acquired);
+        }
+        let acquired = self
+            .template_maps
+            .acquire_fetched(&self.backend, tenant, template_map::AcquireTrigger::Query)
+            .await?;
+        if let Some(counter) = counter {
+            counter.add(acquired.fetched);
+        }
+        Ok(acquired)
     }
 
     /// Run blocking storage work — an audit derivation (`derive_alias_map` /

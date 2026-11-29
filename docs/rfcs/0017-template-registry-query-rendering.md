@@ -138,6 +138,12 @@ A row whose `(template_id, version)` isn't in the registry (should not
 happen once §3.1 lands; a corrupt/foreign row) renders `RetainedVerbatim`
 from `body` (or empty) — never a panic, never a wrong line.
 
+> **Amended by RFC 0069 (2026-11-29).** A structured body that does not
+> decode renders its stored bytes under `RetainedVerbatim`, not an empty
+> line. Stored body bytes that are not valid UTF-8 render as their lossy
+> conversion under `RetainedLossy` (`retained_lossy` on the query
+> endpoint), so the row says it is not byte-exact. See RFC 0069 §3.2.
+
 ### 3.4 `LogRow` + `QueryResult` (B1/B2-compatible)
 
 `QueryResult` keeps `rows: u64` (the count — B1/B2 and existing tests are
@@ -175,6 +181,12 @@ field-for-field as Ourios-owned typed fields:
 - `attributes` and `resource_attributes`, **decoded** from the stored
   canonical JSON (RFC 0005 §3.3) into structured key/values — not handed
   back as an opaque JSON blob;
+
+  > **Amended by RFC 0069 (2026-11-29).** An attribute cell that does
+  > not decode comes back as the one reserved attribute
+  > `ourios.attribute.undecodable`, whose string value is the stored
+  > JSON (masked whole for a masked reader, RFC 0047 §3.4). The row's
+  > other cells decode as usual. See RFC 0069 §3.2.
 - `scope_name` / `scope_version`;
 - `dropped_attributes_count` (carried verbatim, never recomputed);
 - the **body** (below), with its `Reconstruction` marker.

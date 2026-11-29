@@ -417,7 +417,9 @@ fn plan_filter(
 }
 
 /// `mined` rendered against `registry` and the tail's `templates`, which
-/// can be newer than the stored map.
+/// can be newer than the stored map. With templates, only the definitions
+/// the rows use are copied, so the cost follows the result, not the
+/// tenant's template history.
 fn rendered(
     mined: &[ourios_core::record::MinedRecord],
     registry: &TemplateRegistry,
@@ -426,7 +428,12 @@ fn rendered(
     if templates.is_empty() {
         return LogRow::from_records(mined, registry);
     }
-    LogRow::from_records(mined, &tail::registry_with(registry, templates))
+    let used: TemplateRegistry = mined
+        .iter()
+        .map(|record| (record.template_id, record.template_version))
+        .filter_map(|key| registry.get(&key).map(|tokens| (key, tokens.clone())))
+        .collect();
+    LogRow::from_records(mined, &tail::registry_with(&used, templates))
 }
 
 /// The template map a query compiled against, and whether its predicate
@@ -950,23 +957,6 @@ impl Querier {
             ..
         } = scan;
         let tenant = scope.tenant;
-        // With a tail, `body ==` resolves against a map acquired after the
-        // tail's read point, with the tail's templates (RFC 0065 §6.7).
-        let (acquired, registry, map_fetched) = match &tail {
-            Some(read) if body => {
-                let (acquisition, registry) = self.tail_registry(tenant, read).await?;
-                let fetched = acquisition.fetched;
-                (Some(acquisition), Some(registry), fetched)
-            }
-            _ => (acquired, None, 0),
-        };
-        let rendering = Rendering {
-            acquired,
-            templates: tail
-                .as_ref()
-                .map(|read| read.templates.clone())
-                .unwrap_or_default(),
-        };
         let tail_rows = match &tail {
             Some(read) => tail::batches(read, &self.promoted)?,
             None => Vec::new(),
@@ -974,6 +964,9 @@ impl Querier {
         if urls.is_empty() && tail_rows.is_empty() {
             return Ok(empty_result(terminal.aggregate()));
         }
+        let (rendering, registry) = self
+            .after_tail_read(ctx, tenant, tail.as_ref(), (acquired, body))
+            .await?;
         let files_opened = urls.len() as u64;
 
         // Union schema + promoted no-coercion adapter — the rationale
@@ -995,7 +988,6 @@ impl Querier {
             }
         };
         result.stats.files_opened = files_opened;
-        result.bytes_fetched += map_fetched;
         Ok(result)
     }
 

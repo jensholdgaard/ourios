@@ -635,3 +635,60 @@ async fn body_equality_matches_a_file_published_during_the_read() {
 
     assert_eq!(seqs(&result), [5]);
 }
+
+/// RFC 0065 §6.7: with a tail, rendering never reuses a map acquired at
+/// compile time. A `resolves_to` query acquires one before the read; a file
+/// published during the read, its template audited first, still renders
+/// from a map acquired after the read point, though the tail sends no
+/// definitions.
+#[tokio::test]
+async fn a_compile_time_map_is_not_reused_to_render_after_the_read() {
+    use ourios_core::audit::{AuditEvent, AuditPayload, TemplateChange, hash_triggering_line};
+    use ourios_miner::reconstruct::Reconstruction;
+
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let store = Arc::new(Store::local(bucket.path()).expect("store"));
+    let created = AuditEvent {
+        tenant_id: TenantId::new("a"),
+        timestamp: crate::common::at(TS0),
+        payload: AuditPayload::Template {
+            template_id: 8,
+            triggering_line_hash: hash_triggering_line(LOGGED_IN.as_bytes()),
+            triggering_line_sample: None,
+            change: TemplateChange::Created {
+                new_template: LOGGED_IN.to_owned(),
+            },
+        },
+    };
+    let tail = FakeTail {
+        late: Some((
+            Arc::clone(&store),
+            vec![logged_in(8, 5, "4711", "10.0.0.3")],
+        )),
+        late_audit: Some((bucket.path().to_path_buf(), vec![created])),
+        ..FakeTail::default()
+    };
+    let querier = Querier::new(bucket.path()).with_tail(Arc::new(tail));
+    let query = ourios_querier::dsl::parse("resolves_to(8) | limit 10").expect("parse");
+
+    let result = querier
+        .run_query_with(
+            &query,
+            &TenantId::new("a"),
+            NOW,
+            DEFAULT_WINDOW_NS,
+            None,
+            QueryOptions::default(),
+        )
+        .await
+        .expect("query");
+
+    let bodies: Vec<LogBody> = result.records.iter().map(|row| row.body.clone()).collect();
+    assert_eq!(
+        bodies,
+        [LogBody::Rendered {
+            line: b"user 4711 logged in from 10.0.0.3".to_vec(),
+            reconstruction: Reconstruction::Faithful,
+        }]
+    );
+}

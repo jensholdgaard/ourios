@@ -319,6 +319,44 @@ pub(crate) fn registry_with(
 }
 
 impl crate::Querier {
+    /// What a scan renders against, and the registry `body ==` resolves
+    /// against, given the compile-time `acquired` map and whether the
+    /// predicate has `body ==`. With a tail, both come from a map acquired
+    /// after the tail's read point (RFC 0065 §6.7): a file the scan reads
+    /// may have been published since compilation, so the compile-time map
+    /// is never reused. Its bytes count toward the session's at once, so a
+    /// retried attempt still reports them.
+    pub(crate) async fn after_tail_read(
+        &self,
+        ctx: &SessionContext,
+        tenant: &TenantId,
+        tail: Option<&TailRead>,
+        (acquired, body): (Option<MapAcquisition>, bool),
+    ) -> Result<(crate::Rendering, Option<TemplateRegistry>), QueryError> {
+        let Some(read) = tail else {
+            let rendering = crate::Rendering {
+                acquired,
+                templates: Vec::new(),
+            };
+            return Ok((rendering, None));
+        };
+        let (acquired, registry) = if body {
+            let (acquisition, registry) = self.tail_registry(tenant, read).await?;
+            if let Some(counter) = crate::fetch_count::counter(ctx) {
+                counter.add(acquisition.fetched);
+            }
+            (Some(acquisition), Some(registry))
+        } else {
+            // Rendering acquires its map after the scan, past the read point.
+            (None, None)
+        };
+        let rendering = crate::Rendering {
+            acquired,
+            templates: read.templates.clone(),
+        };
+        Ok((rendering, registry))
+    }
+
     /// The map and registry a scan with a tail resolves `body ==` against:
     /// the map acquired after the tail's read point, so every file the scan
     /// reads, listed or published since, has its templates in it, and the

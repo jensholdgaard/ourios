@@ -55,6 +55,7 @@ mod map_refresh;
 mod phase;
 mod plan;
 mod schema_adapt;
+pub mod tail;
 mod template_map;
 #[cfg(feature = "testing")]
 mod template_map_hooks;
@@ -352,6 +353,9 @@ pub struct Querier {
     /// shared by every clone: concurrent queries at one frontier wait on one
     /// acquisition instead of each running their own.
     template_maps: Arc<map_flight::TemplateMapFlights>,
+    /// The replicated WAL's tail (RFC 0065 §6.7), scanned beside the
+    /// Parquet listing; `None` on the local backend.
+    tail: Option<Arc<dyn tail::TailSource>>,
 }
 
 /// The object-store URL scheme/authority the S3 scan registers its
@@ -443,6 +447,7 @@ impl Querier {
             backend: Backend::Local(bucket_root.into()),
             promoted: ourios_parquet::PromotedAttributes::default(),
             template_maps: Arc::default(),
+            tail: None,
         }
     }
 
@@ -458,6 +463,14 @@ impl Querier {
         promoted: ourios_parquet::PromotedAttributes,
     ) -> Self {
         self.promoted = promoted;
+        self
+    }
+
+    /// Read the tenant's replicated tail from `source` beside its Parquet
+    /// files (RFC 0065 §6.7), each row counted once by its ingest position.
+    #[must_use]
+    pub fn with_tail(mut self, source: Arc<dyn tail::TailSource>) -> Self {
+        self.tail = Some(source);
         self
     }
 
@@ -485,6 +498,7 @@ impl Querier {
             backend,
             promoted: ourios_parquet::PromotedAttributes::default(),
             template_maps: Arc::default(),
+            tail: None,
         })
     }
 
@@ -806,11 +820,22 @@ impl Querier {
         ) -> Result<Option<datafusion::dataframe::DataFrame>, QueryError>,
     {
         let (scope, last) = (scan.scope, scan.last);
+        // RFC 0065 §6.7's order: the tail's cuts, then the listing, then the
+        // tail at or above those cuts.
+        let cuts = match self.tail_cuts(scope.tenant).await {
+            Ok(cuts) => cuts,
+            Err(failure) => return Attempt::Done(Err(failure.into())),
+        };
         let urls = match file_set::resolve_data_urls(&self.backend, ctx, scope).await {
             Ok(urls) => urls,
             Err(e) => return Attempt::Done(Err(e)),
         };
-        match self.scan_resolved(ctx, urls.clone(), scan).await {
+        let (urls, tail) = match self.read_tail(ctx, scope, cuts.as_ref(), urls).await {
+            Ok(read) => read,
+            Err(tail::Failure::TooOld { .. }) if !last => return Attempt::Stale,
+            Err(failure) => return Attempt::Done(Err(failure.into())),
+        };
+        match self.scan_resolved(ctx, urls.clone(), tail, scan).await {
             Err(e @ QueryError::Storage { .. }) if !last => {
                 match self.file_set_moved(ctx, scope, &urls).await {
                     Ok(true) => Attempt::Stale,
@@ -845,6 +870,7 @@ impl Querier {
         &self,
         ctx: &SessionContext,
         urls: Vec<ListingTableUrl>,
+        tail: Option<tail::TailRead>,
         scan: ScanAttempt<'_, F>,
     ) -> Result<QueryResult, QueryError>
     where
@@ -860,19 +886,29 @@ impl Querier {
             ..
         } = scan;
         let tenant = scope.tenant;
-        if urls.is_empty() {
+        let tail_rows = match &tail {
+            Some(read) => tail::batches(read, &self.promoted)?,
+            None => Vec::new(),
+        };
+        if urls.is_empty() && tail_rows.is_empty() {
             return Ok(empty_result(terminal.aggregate()));
         }
         let files_opened = urls.len() as u64;
 
         // Union schema + promoted no-coercion adapter — the rationale
         // lives on `SchemaMode::Union` (epic #745 wave 2).
-        let base = register_logs_table(ctx, urls, &self.promoted, tenant).await?;
+        let listing = if urls.is_empty() {
+            None
+        } else {
+            Some(register_logs_table(ctx, urls, &self.promoted, tenant).await?)
+        };
+        let base = tail::frame(ctx, listing, tail_rows, tenant)?;
         let mut result = match build_filter(base)? {
             // A provably-empty filter (absent OPTIONAL column) ⇒ no scan. The
             // files were still opened: schema inference read every footer.
             None => empty_result(terminal.aggregate()),
             Some(df) => {
+                let df = tail::deduplicated(df)?;
                 self.run_terminal(ctx, df, tenant, terminal, acquired)
                     .await?
             }
@@ -1403,6 +1439,7 @@ mod tests {
                 backend: Backend::Remote(store),
                 promoted: ourios_parquet::PromotedAttributes::default(),
                 template_maps: Arc::default(),
+                tail: None,
             };
             (querier, counter.expect("wrapped"))
         }

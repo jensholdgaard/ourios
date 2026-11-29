@@ -1,0 +1,279 @@
+//! The replicated WAL's queryable tail (RFC 0065 §6.7): acknowledged rows
+//! not yet in the object store, read from the tenant's groups' tail
+//! replicas and scanned beside its Parquet files, so a query reads its
+//! acks (B14) and counts each record once (B16).
+//!
+//! The querier holds neither a group's log nor its placement, so it reads
+//! the tail through a [`TailSource`] the deployment provides. Per query the
+//! order is fixed by §6.7's read: the groups' checkpoint cuts first
+//! ([`TailSource::cuts`]), then the Parquet listing, then the rows at or
+//! above those cuts ([`TailSource::read`]). A cut read after the listing
+//! could pass a file the listing missed, so the order is the contract.
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+
+use datafusion::arrow::array::RecordBatch;
+use datafusion::common::Column;
+use datafusion::dataframe::DataFrame;
+use datafusion::datasource::listing::ListingTableUrl;
+use datafusion::functions_window::expr_fn::row_number;
+use datafusion::logical_expr::{Expr, ExprFunctionExt, cast, lit};
+use datafusion::prelude::SessionContext;
+use ourios_core::record::MinedRecord;
+use ourios_core::tenant::TenantId;
+use ourios_parquet::{PromotedAttributes, ShapeValidation, columns};
+
+use crate::{QueryError, file_set};
+
+/// A [`TailSource`] call in flight.
+pub type TailFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, TailError>> + Send + 'a>>;
+
+/// Where a querier reads a tenant's tail.
+pub trait TailSource: fmt::Debug + Send + Sync {
+    /// The checkpoint cut of each group the tenant is in (§6.7 step 1),
+    /// read before the Parquet listing.
+    fn cuts<'a>(&'a self, tenant: &'a TenantId) -> TailFuture<'a, Cuts>;
+
+    /// The tenant's rows at or above `cuts` not yet published, and the
+    /// keys of its files published above them, as of one quorum-confirmed
+    /// read point per group (§6.7 step 3). `window` is the query's time
+    /// range, inclusive start and exclusive end, in Unix nanoseconds.
+    fn read<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        cuts: &'a Cuts,
+        window: Option<(u64, u64)>,
+    ) -> TailFuture<'a, TailRead>;
+}
+
+/// The checkpoint cut of each of a tenant's groups.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cuts(pub Vec<GroupCut>);
+
+/// One group's checkpoint cut: every row below it is in the object store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupCut {
+    pub group: u32,
+    pub cut: u64,
+}
+
+/// What [`TailSource::read`] returns for a tenant.
+#[derive(Debug, Clone, Default)]
+pub struct TailRead {
+    /// Keys of the tenant's files published above the cuts as of the read
+    /// points. They are hints: the querier lists their partitions again
+    /// rather than reading a key compaction may have retired.
+    pub published: Vec<String>,
+    /// The unpublished rows, each page an Arrow IPC stream in the record
+    /// files' schema with the ingest position columns.
+    pub pages: Vec<Vec<u8>>,
+    /// The definitions of the templates the rows reference.
+    pub templates: Vec<TailTemplate>,
+}
+
+/// A template a tail row references, as the audit stream records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TailTemplate {
+    pub template_id: u64,
+    pub template_version: u32,
+    /// The tokens, as `ourios_miner::tree::format_template` writes them.
+    pub template: String,
+}
+
+/// Why a [`TailSource`] call did not answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TailError {
+    /// A cut is below the oldest row the group's tail keeps: a checkpoint
+    /// passed it, so the query reads the cuts and the listing again.
+    TooOld { group: u32 },
+    /// The group's tail cannot be read.
+    Unavailable { group: u32 },
+}
+
+/// The tail rows of `read` as batches in the scan's schema: the record
+/// files' columns, the promoted columns of `promoted`, and the ingest
+/// position columns, so they union with the Parquet listing by name.
+pub(crate) fn batches(
+    read: &TailRead,
+    promoted: &PromotedAttributes,
+) -> Result<Vec<RecordBatch>, QueryError> {
+    let mut records: Vec<MinedRecord> = Vec::new();
+    for page in &read.pages {
+        for batch in ourios_parquet::ipc::decode(page).map_err(storage)? {
+            records.extend(
+                ourios_parquet::batch_to_mined_records(&batch, 0, ShapeValidation::Enforce)
+                    .map_err(storage)?,
+            );
+        }
+    }
+    if records.is_empty() {
+        return Ok(Vec::new());
+    }
+    let batch = ourios_parquet::mined_records_to_batch_with_promoted(&records, promoted)
+        .map_err(storage)?;
+    Ok(vec![batch])
+}
+
+fn storage(error: impl fmt::Display) -> QueryError {
+    QueryError::Storage {
+        detail: format!("tail rows: {error}"),
+    }
+}
+
+/// Why a tail read ended a scan attempt.
+pub(crate) enum Failure {
+    /// A cut fell below the tail: read the cuts and the listing again.
+    TooOld {
+        group: u32,
+    },
+    Query(QueryError),
+}
+
+impl From<Failure> for QueryError {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::TooOld { group } => Self::TailUnavailable { group },
+            Failure::Query(error) => error,
+        }
+    }
+}
+
+impl From<TailError> for Failure {
+    fn from(error: TailError) -> Self {
+        match error {
+            TailError::TooOld { group } => Self::TooOld { group },
+            TailError::Unavailable { group } => Self::Query(QueryError::TailUnavailable { group }),
+        }
+    }
+}
+
+impl crate::Querier {
+    /// §6.7 step 1: the tenant's groups' cuts, read before the listing;
+    /// `None` without a tail.
+    pub(crate) async fn tail_cuts(&self, tenant: &TenantId) -> Result<Option<Cuts>, Failure> {
+        match &self.tail {
+            None => Ok(None),
+            Some(source) => Ok(Some(source.cuts(tenant).await?)),
+        }
+    }
+
+    /// §6.7 step 3: the tail at or above `cuts`, and the listing `urls`,
+    /// listed again when files were published since it was taken, so their
+    /// rows are read from the store (or from compaction's replacement of
+    /// them), never from a retired key.
+    pub(crate) async fn read_tail(
+        &self,
+        ctx: &SessionContext,
+        scope: file_set::DataScope<'_>,
+        cuts: Option<&Cuts>,
+        urls: Vec<ListingTableUrl>,
+    ) -> Result<(Vec<ListingTableUrl>, Option<TailRead>), Failure> {
+        let (Some(source), Some(cuts)) = (&self.tail, cuts) else {
+            return Ok((urls, None));
+        };
+        let read = source.read(scope.tenant, cuts, scope.window).await?;
+        if read.published.is_empty() {
+            return Ok((urls, Some(read)));
+        }
+        let urls = file_set::resolve_data_urls(&self.backend, ctx, scope)
+            .await
+            .map_err(Failure::Query)?;
+        Ok((urls, Some(read)))
+    }
+}
+
+/// The scan's input: the Parquet `listing`, the tenant's `tail` rows, or
+/// both by column name. A tail row of another tenant is dropped, whatever
+/// the source returned.
+pub(crate) fn frame(
+    ctx: &SessionContext,
+    listing: Option<DataFrame>,
+    tail: Vec<RecordBatch>,
+    tenant: &TenantId,
+) -> Result<DataFrame, QueryError> {
+    if tail.is_empty() {
+        let listing = listing.ok_or_else(|| storage("no input to scan"))?;
+        // Positions are deduplicated by a window above the scan.
+        return if positioned(&listing) {
+            crate::degraded::located(listing)
+        } else {
+            Ok(listing)
+        };
+    }
+    let tail = ctx
+        .read_batches(tail)
+        .and_then(|rows| rows.filter(column(columns::TENANT_ID).eq(lit(tenant.as_str()))))
+        .map_err(storage)?;
+    // Locate each input where it is built: a file's row is found by
+    // functions the scan resolves, which no window or union above it can.
+    let tail = crate::degraded::unlocated(tail)?;
+    let Some(listing) = listing else {
+        return Ok(tail);
+    };
+    let listing = crate::degraded::located(listing)?;
+    let tail = typed_as(tail, &listing)?;
+    listing.union_by_name(tail).map_err(storage)
+}
+
+/// `tail` with each column the listing also has cast to the listing's
+/// type: the scan reads strings as views, the tail's batches hold plain
+/// strings.
+fn typed_as(tail: DataFrame, listing: &DataFrame) -> Result<DataFrame, QueryError> {
+    let wanted = listing.schema().clone();
+    let projection: Vec<Expr> = tail
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| {
+            let name = field.name();
+            match wanted.field_with_unqualified_name(name) {
+                Ok(target) if target.data_type() != field.data_type() => {
+                    cast(column(name), target.data_type().clone()).alias(name)
+                }
+                _ => column(name),
+            }
+        })
+        .collect();
+    tail.select(projection).map_err(storage)
+}
+
+/// The rank of a row among those sharing its ingest position.
+const POSITION_RANK: &str = "__ourios_position_rank";
+
+/// `df` with each ingest position once (B16): a record the tail and a
+/// published file both hold, or two live files hold, counts once. Rows
+/// without a position, from the local backend, pass unchanged, and a scan
+/// with no position columns at all is returned as it is.
+pub(crate) fn deduplicated(df: DataFrame) -> Result<DataFrame, QueryError> {
+    if !positioned(&df) {
+        return Ok(df);
+    }
+    let key: Vec<Expr> = columns::INGEST_POSITION.iter().map(|c| column(c)).collect();
+    let rank = row_number()
+        .partition_by(key)
+        .build()
+        .map_err(storage)?
+        .alias(POSITION_RANK);
+    let first = column(columns::INGEST_SEQ)
+        .is_null()
+        .or(column(POSITION_RANK).eq(lit(1_u64)));
+    df.window(vec![rank])
+        .and_then(|ranked| ranked.filter(first))
+        .and_then(|kept| kept.drop_columns(&[POSITION_RANK]))
+        .map_err(storage)
+}
+
+/// Whether `df` carries the ingest position columns.
+fn positioned(df: &DataFrame) -> bool {
+    df.schema()
+        .field_with_unqualified_name(columns::INGEST_SEQ)
+        .is_ok()
+}
+
+/// A column by its exact name: promoted columns hold dots, which an
+/// identifier would split.
+fn column(name: &str) -> Expr {
+    Expr::Column(Column::from_name(name))
+}

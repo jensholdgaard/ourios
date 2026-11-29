@@ -299,21 +299,39 @@ The querier takes the voting layout (`peers`, `groups`,
 tenant is in and which voters a group has cannot drift from the
 receivers'. It reads `tail_peers` from its own configuration because the
 tail pool is not recorded in the store, and it needs no `tail_replicas`:
-for each group it asks the tail peers in the group's rendezvous order
-(§6.1) until one hosts the group (§6.7). `tail_peers` has the
-receiver's format and may differ from it during a tail-pool change; a
-peer that does not host a group answers so, and the querier asks the
-next. `tls` holds the querier's client certificate, whose identity (a
+it finds a group's hosts by asking the tail peers in the group's
+rendezvous order (§6.1), keeps the hosts it has found, and spreads its
+`Tail` calls across them (§6.7, B24). A peer that answers that it does
+not host the group, as one left in a stale `tail_peers` during a
+tail-pool change does, is dropped from those hosts and the next peer in
+rendezvous order is asked. `tail_peers` has the receiver's format and
+may differ from it during such a change. `tls` holds the querier's client certificate, whose identity (a
 URI or DNS subject alternative name) a tail replica checks against its
 `tail_clients` (§6.8), and the CA it verifies the tail replicas
 against. Every leaf is `${env:VAR}`-substitutable, with bare env under
 `OURIOS_QUERIER_TAIL_*`. Classification under RFC 0004: `tail_peers`
 may change at any time; `tls` is credentials.
 
+The querier's store credentials grant read-only access to
+`wal/replicated/`: reading `cluster.json`, every group's `formed.json`
+and every log's `checkpoint.json`, and listing that prefix, so it can
+tell an absent object from one it may not read. A read the store denies
+is an error, never an absent layout. The layout is fixed at first start
+and a group's formation for its log's life (§6.1), so the querier keeps
+both once read; during a store outage it uses what it kept, and the
+checkpoint comes from the tail replica (§6.7). A querier that has not
+read them yet reports every group's tail unavailable (B17) until the
+store returns.
+
 A querier without `querier.tail` reads no tail. One whose store holds a
 replicated layout then refuses to start, naming the missing section,
 rather than answer every query without the acknowledged records not yet
-in the store (B14, B17).
+in the store (B14, B17). The layout can appear after the querier
+starts, written by the first replicated receiver (§6.1), so a querier
+without the section looks for it again before a query it answers,
+keeping an absent result for at most 10 seconds. Once the layout
+appears, every query fails naming the missing section, until the
+querier restarts with it.
 
 ## 4. Background — the Rust replication ecosystem
 
@@ -1194,8 +1212,15 @@ the mass-failover time and vote-log batching as tuning signals.
 >   `cluster.json`, the group's cut through its `formed.json` log id, and
 >   returns those records, asking the next tail peer in rendezvous order
 >   when one does not host the group
+> - **And** it spreads its calls across the tail peers it has found
+>   hosting a group, and during a store outage it reads the tail with the
+>   layout and formation it kept
 > - **And** a querier without `querier.tail` over a store holding a
->   replicated layout refuses to start, naming the missing section
+>   replicated layout refuses to start, naming the missing section; one
+>   started before the layout was written fails its queries naming the
+>   section once the layout appears
+> - **And** a layout or formation read the store denies fails the query,
+>   rather than being read as no layout
 
 ## 6. Proposed design
 

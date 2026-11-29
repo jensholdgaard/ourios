@@ -257,6 +257,33 @@ fn rfc0065_14_require_complete_fails_when_the_tail_is_unavailable() {
     );
 }
 
+/// Scenario RFC0065.35 — a querier holding only `querier.tail` finds a
+/// tenant's group, voters and cut from the store's layout and formation,
+/// asks the next tail peer in rendezvous order when one does not host the
+/// group, spreads its calls across the hosts it found, and reads the tail
+/// with the layout it kept during a store outage.
+#[test]
+#[ignore = "RFC0065.35 stub — implemented with the querier's tail client and its wiring (T3c/T3d)"]
+fn rfc0065_35_a_querier_finds_the_tail_from_the_stores_layout() {
+    todo!(
+        "RFC0065.35 — a served querier with only `querier.tail` and one stale tail peer \
+         returns acknowledged records not yet published"
+    );
+}
+
+/// Scenario RFC0065.35 — a querier without `querier.tail` over a store
+/// holding a replicated layout refuses to start, and one started before
+/// the layout was written fails its queries naming the section once it
+/// appears; a denied layout read fails the query.
+#[test]
+#[ignore = "RFC0065.35 stub — implemented with the querier's tail configuration (T3d)"]
+fn rfc0065_35_a_querier_without_tail_config_refuses_a_replicated_store() {
+    todo!(
+        "RFC0065.35 — refuse to start, then fail queries once the layout appears, \
+         naming `querier.tail`; a denied read is an error"
+    );
+}
+
 /// Scenario RFC0065.14 — the same holds for `parquet_unavailable` during a
 /// store outage (RFC0065.21): `require_complete: true` fails retryably
 /// naming what was unavailable, with no rows.

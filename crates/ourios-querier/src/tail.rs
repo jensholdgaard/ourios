@@ -24,7 +24,11 @@ use datafusion::prelude::SessionContext;
 use ourios_core::tenant::TenantId;
 use ourios_parquet::{PromotedAttributes, columns};
 
-use crate::{QueryError, file_set};
+use ourios_miner::tree::parse_template;
+
+use crate::map_flight::MapAcquisition;
+use crate::template_map::AcquireTrigger;
+use crate::{QueryError, TemplateRegistry, file_set};
 
 /// A [`TailSource`] call in flight.
 pub type TailFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, TailError>> + Send + 'a>>;
@@ -296,4 +300,77 @@ fn positioned(df: &DataFrame) -> bool {
 /// identifier would split.
 fn column(name: &str) -> Expr {
     Expr::Column(Column::from_name(name))
+}
+
+/// `base` with the tail's template definitions it lacks: a tail row's
+/// template can be newer than the stored map. A definition the map holds
+/// is kept as the map has it; both come from one miner, so they agree.
+pub(crate) fn registry_with(
+    base: &TemplateRegistry,
+    templates: &[TailTemplate],
+) -> TemplateRegistry {
+    let mut registry = base.clone();
+    for template in templates {
+        registry
+            .entry((template.template_id, template.template_version))
+            .or_insert_with(|| parse_template(&template.template));
+    }
+    registry
+}
+
+impl crate::Querier {
+    /// What a scan renders against, and the registry `body ==` resolves
+    /// against, given the compile-time `acquired` map and whether the
+    /// predicate has `body ==`. With a tail, both come from a map acquired
+    /// after the tail's read point (RFC 0065 §6.7): a file the scan reads
+    /// may have been published since compilation, so the compile-time map
+    /// is never reused. Its bytes count toward the session's at once, so a
+    /// retried attempt still reports them.
+    pub(crate) async fn after_tail_read(
+        &self,
+        ctx: &SessionContext,
+        tenant: &TenantId,
+        tail: Option<&TailRead>,
+        (acquired, body): (Option<MapAcquisition>, bool),
+    ) -> Result<(crate::Rendering, Option<TemplateRegistry>), QueryError> {
+        let Some(read) = tail else {
+            let rendering = crate::Rendering {
+                acquired,
+                templates: Vec::new(),
+            };
+            return Ok((rendering, None));
+        };
+        let (acquired, registry) = if body {
+            let (acquisition, registry) = self.tail_registry(tenant, read).await?;
+            if let Some(counter) = crate::fetch_count::counter(ctx) {
+                counter.add(acquisition.fetched);
+            }
+            (Some(acquisition), Some(registry))
+        } else {
+            // Rendering acquires its map after the scan, past the read point.
+            (None, None)
+        };
+        let rendering = crate::Rendering {
+            acquired,
+            templates: read.templates.clone(),
+        };
+        Ok((rendering, registry))
+    }
+
+    /// The map and registry a scan with a tail resolves `body ==` against:
+    /// the map acquired after the tail's read point, so every file the scan
+    /// reads, listed or published since, has its templates in it, and the
+    /// tail's own definitions added (RFC 0065 §6.7).
+    pub(crate) async fn tail_registry(
+        &self,
+        tenant: &TenantId,
+        read: &TailRead,
+    ) -> Result<(MapAcquisition, TemplateRegistry), QueryError> {
+        let acquisition = self
+            .template_maps
+            .acquire_fetched(&self.backend, tenant, AcquireTrigger::Query)
+            .await?;
+        let registry = registry_with(acquisition.map.registry(), &read.templates);
+        Ok((acquisition, registry))
+    }
 }

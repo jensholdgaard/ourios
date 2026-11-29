@@ -9,7 +9,8 @@
 //! configured tail peers that host it. The reader starts each read at the
 //! next peer in turn of the group's rendezvous order, so reads spread
 //! across the hosts. A peer that answers that it does not host the group
-//! is asked last from then on, and the next one is asked instead.
+//! is asked last for the group's next reads, and the next one is asked
+//! instead.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
@@ -64,14 +65,27 @@ pub struct TailReader {
     kept: Mutex<Kept>,
 }
 
+/// How many of a group's reads a peer that answered it does not host the
+/// group is asked last for, before it is taken in turn again: a tail-pool
+/// change (§3.8) can make it a host. A starting value; a peer asked in turn
+/// that still does not host the group costs one call.
+const ABSENT_FOR_READS: u32 = 16;
+
 /// What the reader keeps between reads.
 #[derive(Default)]
 struct Kept {
     layout: Option<VotingLayout>,
     logs: HashMap<u32, u32>,
-    /// Per group, the tail peers that answered they do not host it.
-    absent: HashMap<u32, Vec<String>>,
+    /// Per group, where its next read starts and the tail peers asked last.
+    groups: HashMap<u32, Rotation>,
+}
+
+/// One group's place in its rendezvous order, and the peers that answered
+/// they do not host it, each with the reads left before it is in turn again.
+#[derive(Default)]
+struct Rotation {
     turn: usize,
+    absent: HashMap<String, u32>,
 }
 
 impl TailReader {
@@ -205,7 +219,11 @@ impl TailReader {
     /// next peer in turn, the peers that answered they do not host it last.
     fn candidates(&self, group: u32) -> Vec<String> {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        let absent = kept.absent.get(&group).cloned().unwrap_or_default();
+        let rotation = kept.groups.entry(group).or_default();
+        rotation.absent.retain(|_, reads| {
+            *reads = reads.saturating_sub(1);
+            *reads > 0
+        });
         let ranked = place(
             group,
             self.tail_peers.iter().map(String::as_str),
@@ -213,28 +231,26 @@ impl TailReader {
         );
         let (mut hosting, last): (Vec<&str>, Vec<&str>) = ranked
             .into_iter()
-            .partition(|peer| !absent.iter().any(|gone| gone == peer));
+            .partition(|peer| !rotation.absent.contains_key(*peer));
         if !hosting.is_empty() {
-            let start = kept.turn % hosting.len();
+            let start = rotation.turn % hosting.len();
             hosting.rotate_left(start);
         }
-        kept.turn = kept.turn.wrapping_add(1);
+        rotation.turn = rotation.turn.wrapping_add(1);
         hosting.into_iter().chain(last).map(str::to_owned).collect()
     }
 
     fn found(&self, group: u32, peer: &str) {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(absent) = kept.absent.get_mut(&group) {
-            absent.retain(|gone| gone != peer);
+        if let Some(rotation) = kept.groups.get_mut(&group) {
+            rotation.absent.remove(peer);
         }
     }
 
     fn lost(&self, group: u32, peer: &str) {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        let absent = kept.absent.entry(group).or_default();
-        if !absent.iter().any(|gone| gone == peer) {
-            absent.push(peer.to_owned());
-        }
+        let rotation = kept.groups.entry(group).or_default();
+        rotation.absent.insert(peer.to_owned(), ABSENT_FOR_READS);
     }
 
     /// The voting layout, read once and kept; `None` while the store holds

@@ -3,14 +3,14 @@
 //! group, over the peer protocol.
 
 use std::num::NonZeroU32;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ourios_parquet::Store;
 
-use super::{GroupCut, TailFailure, TailReader, TenantTail};
+use super::{ABSENT_FOR_READS, GroupCut, TailFailure, TailReader, TenantTail};
 use crate::replicated::layout::{LAYOUT_KEY, VotingLayout};
+use crate::replicated::placement::group_of;
 use crate::replicated::raft::bundle::{CutId, pointer};
 use crate::replicated::raft::cluster::{Serving, bind, serve};
 use crate::replicated::raft::formation::{Formation, formed_key};
@@ -27,18 +27,39 @@ const LOG: u32 = 7;
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// How a fake tail peer answers.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Answer {
     Hosts,
     NotHosted,
     TooOld,
 }
 
-/// A tail peer answering every read as `answer` says, counting its reads.
-struct Fake {
-    answer: Answer,
-    reads: Arc<AtomicUsize>,
+/// A fake tail peer's answer and the group of each read it served.
+#[derive(Clone)]
+struct Seen(Arc<Mutex<(Answer, Vec<u32>)>>);
+
+impl Seen {
+    fn answer(&self, answer: Answer) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).0 = answer;
+    }
+
+    /// The group of every read it was asked.
+    fn served(&self) -> Vec<u32> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+            .clone()
+    }
+
+    /// Every read it was asked, hosted or not.
+    fn asked(&self) -> usize {
+        self.served().len()
+    }
 }
+
+/// A tail peer answering every read as its [`Seen`] says, recording it.
+struct Fake(Seen);
 
 fn template() -> TemplateDefinition {
     TemplateDefinition {
@@ -50,8 +71,9 @@ fn template() -> TemplateDefinition {
 
 impl TailTarget for Fake {
     fn tail(&self, query: TailQuery) -> Tailing {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        let answer = match self.answer {
+        let mut seen = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.1.push(query.group);
+        let answer = match seen.0 {
             Answer::Hosts => Ok(TailPoint {
                 read: 42,
                 published: vec![format!("data/{}/published.parquet", query.tenant)],
@@ -84,17 +106,13 @@ impl TailTarget for Fake {
     }
 }
 
-/// A tail peer serving `answer` over loopback; its address and read count.
-fn peer(answer: Answer) -> (String, Arc<AtomicUsize>, Serving) {
-    let reads = Arc::new(AtomicUsize::new(0));
+/// A tail peer serving `answer` over loopback; its address and what it saw.
+fn peer(answer: Answer) -> (String, Seen, Serving) {
+    let seen = Seen(Arc::new(Mutex::new((answer, Vec::new()))));
     let server = ReplicationServer::<GroupSm>::default();
-    let target = Fake {
-        answer,
-        reads: Arc::clone(&reads),
-    };
-    server.serve_tails(Arc::new(target), Clients::anyone());
+    server.serve_tails(Arc::new(Fake(seen.clone())), Clients::anyone());
     let (incoming, addr) = bind();
-    (addr.to_string(), reads, serve(server, incoming))
+    (addr.to_string(), seen, serve(server, incoming))
 }
 
 /// The store a single-group cluster leaves: its layout, its group's
@@ -178,7 +196,7 @@ async fn the_cut_follows_the_layout_formation_and_checkpoint() {
 /// every page and the templates they reference are read.
 #[tokio::test]
 async fn the_tail_is_read_from_a_peer_that_hosts_the_group() {
-    let (absent, absent_reads, _a) = peer(Answer::NotHosted);
+    let (absent, absent_seen, _a) = peer(Answer::NotHosted);
     let (host, _, _h) = peer(Answer::Hosts);
     let reader = reader(store(), &[("t1", &absent), ("t2", &host)]);
     let cuts = reader.cuts("acme").await.expect("cuts");
@@ -196,7 +214,7 @@ async fn the_tail_is_read_from_a_peer_that_hosts_the_group() {
         );
     }
     assert_eq!(
-        absent_reads.load(Ordering::SeqCst),
+        absent_seen.asked(),
         1,
         "a peer that does not host the group is asked once, then last"
     );
@@ -205,8 +223,8 @@ async fn the_tail_is_read_from_a_peer_that_hosts_the_group() {
 /// Reads spread across the tail peers that host a group.
 #[tokio::test]
 async fn reads_spread_across_the_hosts() {
-    let (first, first_reads, _f) = peer(Answer::Hosts);
-    let (second, second_reads, _s) = peer(Answer::Hosts);
+    let (first, first_seen, _f) = peer(Answer::Hosts);
+    let (second, second_seen, _s) = peer(Answer::Hosts);
     let reader = reader(store(), &[("t1", &first), ("t2", &second)]);
     let cuts = reader.cuts("acme").await.expect("cuts");
 
@@ -214,11 +232,98 @@ async fn reads_spread_across_the_hosts() {
         reader.read("acme", &cuts, None).await.expect("read");
     }
 
-    let reads = (
-        first_reads.load(Ordering::SeqCst),
-        second_reads.load(Ordering::SeqCst),
-    );
+    let reads = (first_seen.asked(), second_seen.asked());
     assert_eq!(reads, (2, 2), "each host serves half the reads");
+}
+
+/// A tenant of the two-group layout [`two_groups`] holds, in `group`.
+fn tenant_in(group: u32) -> String {
+    let groups = NonZeroU32::new(2).expect("two");
+    (0..1_000)
+        .map(|i| format!("tenant-{i}"))
+        .find(|tenant| group_of(tenant.as_bytes(), groups) == group)
+        .expect("a tenant")
+}
+
+/// A two-group cluster's store: group `g` formed under log `LOG + g`, each
+/// log's checkpoint at seq 10.
+fn two_groups() -> Store {
+    let store = Store::in_memory();
+    let layout = VotingLayout::new(VOTERS, NonZeroU32::new(2).expect("two"), 3);
+    store
+        .put_blocking(LAYOUT_KEY, layout.encode().expect("encode"))
+        .expect("layout");
+    for group in 0..2 {
+        let members = (1..)
+            .zip(VOTERS)
+            .map(|(n, voter)| (voter.to_owned(), NodeId::from(n)))
+            .collect();
+        let formation = Formation::new(group, LOG + group, members, &VOTERS).expect("formation");
+        store
+            .put_blocking(&formed_key(group), formation.encode().expect("encode"))
+            .expect("formation");
+        let cut = CutId {
+            log: LOG + group,
+            seq: 10,
+            term: 1,
+        };
+        store
+            .put_blocking(&pointer::key(LOG + group), pointer::encode(cut))
+            .expect("checkpoint");
+    }
+    store
+}
+
+/// Each group's reads spread across its hosts on their own: reads of two
+/// groups taken in turn still reach every host for each group.
+#[tokio::test]
+async fn each_groups_reads_spread_on_their_own() {
+    let (first, first_seen, _f) = peer(Answer::Hosts);
+    let (second, second_seen, _s) = peer(Answer::Hosts);
+    let reader = reader(two_groups(), &[("t1", &first), ("t2", &second)]);
+    let tenants = [tenant_in(0), tenant_in(1)];
+    let mut cuts = Vec::new();
+    for tenant in &tenants {
+        cuts.push(reader.cuts(tenant).await.expect("cuts"));
+    }
+
+    for _ in 0..4 {
+        for (tenant, cut) in tenants.iter().zip(&cuts) {
+            reader.read(tenant, cut, None).await.expect("read");
+        }
+    }
+
+    for seen in [first_seen, second_seen] {
+        let mut groups = seen.served();
+        groups.sort_unstable();
+        groups.dedup();
+        assert_eq!(groups, [0, 1], "every host serves both groups");
+    }
+}
+
+/// A peer that answered it does not host a group is taken in turn again
+/// after [`ABSENT_FOR_READS`] of the group's reads, so one that has since
+/// become a host, after a tail-pool change, serves reads.
+#[tokio::test]
+async fn a_peer_that_did_not_host_is_asked_again_later() {
+    let (late, late_seen, _l) = peer(Answer::NotHosted);
+    let (host, _, _h) = peer(Answer::Hosts);
+    let reader = reader(store(), &[("t1", &late), ("t2", &host)]);
+    let cuts = reader.cuts("acme").await.expect("cuts");
+    while late_seen.asked() == 0 {
+        reader.read("acme", &cuts, None).await.expect("read");
+    }
+    late_seen.answer(Answer::Hosts);
+    let asked = late_seen.asked();
+
+    for _ in 0..2 * ABSENT_FOR_READS {
+        reader.read("acme", &cuts, None).await.expect("read");
+    }
+
+    assert!(
+        late_seen.asked() > asked,
+        "the peer is asked again, and serves once it hosts the group"
+    );
 }
 
 /// A cut below the tail is too old: the querier reads the cuts again.

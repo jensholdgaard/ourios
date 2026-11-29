@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use ourios_core::record::{IngestPosition, MinedRecord};
 use ourios_core::tenant::TenantId;
 use ourios_parquet::{DEFAULT_ZSTD_LEVEL, PartitionKey, PromotedAttributes, Store, Writer};
-use ourios_querier::tail::{Cuts, GroupCut, TailError, TailFuture, TailRead, TailSource};
+use ourios_querier::tail::{
+    Cuts, GroupCut, TailError, TailFuture, TailRead, TailSource, TailTemplate,
+};
 use ourios_querier::{LogBody, Querier, QueryError, QueryOptions, QueryResult, Visibility};
 
 use crate::common::{DEFAULT_WINDOW_NS, NOW, TS0, kv, no_aliases, rec_with_attrs};
@@ -71,6 +73,11 @@ struct FakeTail {
     leaks: bool,
     /// Pages returned as they are, after those built from `rows`.
     raw_pages: Vec<Vec<u8>>,
+    /// The template definitions returned with the rows.
+    templates: Vec<TailTemplate>,
+    /// Audit events written to this bucket before the late file is
+    /// published, as a flush publishes its templates first.
+    late_audit: Option<(std::path::PathBuf, Vec<ourios_core::audit::AuditEvent>)>,
     cuts: AtomicUsize,
     reads: AtomicUsize,
 }
@@ -112,6 +119,9 @@ impl TailSource for FakeTail {
             }
             let mut late_key = self.late_key.lock().unwrap_or_else(PoisonError::into_inner);
             if let (Some((store, recs)), None) = (&self.late, late_key.as_ref()) {
+                if let Some((bucket, events)) = &self.late_audit {
+                    crate::common::write_audit(bucket, events);
+                }
                 *late_key = Some(publish(store, recs));
             }
             let rows: Vec<MinedRecord> = self
@@ -129,7 +139,7 @@ impl TailSource for FakeTail {
             Ok(TailRead {
                 published: late_key.iter().cloned().collect(),
                 pages,
-                templates: Vec::new(),
+                templates: self.templates.clone(),
             })
         })
     }
@@ -489,4 +499,139 @@ async fn pages_with_different_schemas_are_read_together() {
     let result = run(&querier, "true | limit 10", None).await.expect("query");
 
     assert_eq!(seqs(&result), [0, 1, 2, 3]);
+}
+
+const LOGGED_IN: &str = "user <*> logged in from <*>";
+
+/// A faithfully mined `user <user> logged in from <ip>` row of template
+/// `template_id`, at position `seq`.
+fn logged_in(template_id: u64, seq: u64, user: &str, ip: &str) -> MinedRecord {
+    use ourios_core::audit::ParamType;
+    use ourios_core::record::Param;
+    let param = |value: &str| Param {
+        type_tag: ParamType::Str,
+        value: value.to_owned(),
+    };
+    MinedRecord {
+        template_id,
+        params: vec![param(user), param(ip)],
+        separators: ["", " ", " ", " ", " ", " ", ""]
+            .map(str::to_owned)
+            .to_vec(),
+        body: None,
+        lossy_flag: false,
+        confidence: 1.0,
+        ..positioned("a", seq)
+    }
+}
+
+/// A tail whose rows use template 9, which only the tail holds.
+fn tail_minted() -> FakeTail {
+    FakeTail {
+        rows: vec![
+            logged_in(9, 0, "4711", "10.0.0.3"),
+            logged_in(9, 1, "4712", "10.0.0.9"),
+        ],
+        templates: vec![TailTemplate {
+            template_id: 9,
+            template_version: 1,
+            template: LOGGED_IN.to_owned(),
+        }],
+        ..FakeTail::default()
+    }
+}
+
+/// RFC 0065 §6.7: a tail row whose template the stored map does not hold
+/// yet renders from the definition the tail sends with it.
+#[tokio::test]
+async fn a_tail_row_renders_from_the_tails_template() {
+    use ourios_miner::reconstruct::Reconstruction;
+
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let querier = Querier::new(bucket.path()).with_tail(Arc::new(tail_minted()));
+
+    let result = run(&querier, "true | limit 10", None).await.expect("query");
+
+    let mut rows: Vec<_> = result.records.iter().collect();
+    rows.sort_by_key(|row| row.time_unix_nano);
+    let lines: Vec<LogBody> = rows.iter().map(|row| row.body.clone()).collect();
+    let faithful = |line: &str| LogBody::Rendered {
+        line: line.as_bytes().to_vec(),
+        reconstruction: Reconstruction::Faithful,
+    };
+    assert_eq!(
+        lines,
+        [
+            faithful("user 4711 logged in from 10.0.0.3"),
+            faithful("user 4712 logged in from 10.0.0.9")
+        ]
+    );
+}
+
+/// RFC 0065 §6.7: `body ==` resolves against the tail's templates too, so
+/// a tail row with a template the stored map lacks is matched.
+#[tokio::test]
+async fn body_equality_matches_a_tail_row_by_the_tails_template() {
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let querier = Querier::new(bucket.path()).with_tail(Arc::new(tail_minted()));
+
+    let hit = run(
+        &querier,
+        r#"body == "user 4711 logged in from 10.0.0.3" | limit 10"#,
+        None,
+    )
+    .await
+    .expect("query");
+    let miss = run(
+        &querier,
+        r#"body == "user 4711 logged in from 10.0.0.9" | limit 10"#,
+        None,
+    )
+    .await
+    .expect("query");
+
+    assert_eq!(seqs(&hit), [0]);
+    assert_eq!(miss.rows, 0);
+}
+
+/// RFC 0065 §6.7: the querier acquires its map after the tail's read point,
+/// so a file published between the listing and the read, its template
+/// audited first as a flush does, is matched by `body ==`.
+#[tokio::test]
+async fn body_equality_matches_a_file_published_during_the_read() {
+    use ourios_core::audit::{AuditEvent, AuditPayload, TemplateChange, hash_triggering_line};
+
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let store = Arc::new(Store::local(bucket.path()).expect("store"));
+    let created = AuditEvent {
+        tenant_id: TenantId::new("a"),
+        timestamp: crate::common::at(TS0),
+        payload: AuditPayload::Template {
+            template_id: 8,
+            triggering_line_hash: hash_triggering_line(LOGGED_IN.as_bytes()),
+            triggering_line_sample: None,
+            change: TemplateChange::Created {
+                new_template: LOGGED_IN.to_owned(),
+            },
+        },
+    };
+    let tail = FakeTail {
+        late: Some((
+            Arc::clone(&store),
+            vec![logged_in(8, 5, "4711", "10.0.0.3")],
+        )),
+        late_audit: Some((bucket.path().to_path_buf(), vec![created])),
+        ..FakeTail::default()
+    };
+    let querier = Querier::new(bucket.path()).with_tail(Arc::new(tail));
+
+    let result = run(
+        &querier,
+        r#"body == "user 4711 logged in from 10.0.0.3" | limit 10"#,
+        None,
+    )
+    .await
+    .expect("query");
+
+    assert_eq!(seqs(&result), [5]);
 }

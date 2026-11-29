@@ -199,9 +199,8 @@ pub(crate) fn frame(
             Ok(listing)
         };
     }
-    let tail = ctx
-        .read_batches(tail)
-        .and_then(|rows| rows.filter(column(columns::TENANT_ID).eq(lit(tenant.as_str()))))
+    let tail = pages(ctx, tail)?
+        .filter(column(columns::TENANT_ID).eq(lit(tenant.as_str())))
         .map_err(storage)?;
     // Locate each input where it is built: a file's row is found by
     // functions the scan resolves, which no window or union above it can.
@@ -212,6 +211,30 @@ pub(crate) fn frame(
     let listing = crate::degraded::located(listing)?;
     let tail = typed_as(tail, &listing)?;
     listing.union_by_name(tail).map_err(storage)
+}
+
+/// The tail's batches as one frame. Pages from tail replicas on different
+/// releases can differ in schema, an OPTIONAL column one has and another
+/// lacks, so each schema is read on its own and the frames are joined by
+/// column name, a missing column read as `NULL`.
+fn pages(ctx: &SessionContext, batches: Vec<RecordBatch>) -> Result<DataFrame, QueryError> {
+    let mut groups: Vec<Vec<RecordBatch>> = Vec::new();
+    for batch in batches {
+        match groups
+            .iter_mut()
+            .find(|group| group[0].schema() == batch.schema())
+        {
+            Some(group) => group.push(batch),
+            None => groups.push(vec![batch]),
+        }
+    }
+    let mut frames = groups
+        .into_iter()
+        .map(|group| ctx.read_batches(group).map_err(storage));
+    let first = frames.next().ok_or_else(|| storage("no tail rows"))??;
+    frames.try_fold(first, |joined, frame| {
+        joined.union_by_name(frame?).map_err(storage)
+    })
 }
 
 /// `tail` with each column the listing also has cast to the listing's

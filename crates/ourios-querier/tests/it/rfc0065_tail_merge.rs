@@ -455,3 +455,38 @@ async fn a_tail_row_a_writer_would_refuse_is_still_read() {
     assert_eq!(count.aggregate.expect("count")[0].count, 3);
     assert_eq!(rows.records.len(), 3, "every row returned");
 }
+
+/// §6.7 lets any tail replica serve any page, so pages from replicas on
+/// different releases can differ in schema. A page holding a column
+/// another lacks is joined by name, the missing column read as `NULL`.
+#[tokio::test]
+async fn pages_with_different_schemas_are_read_together() {
+    use std::sync::Arc as StdArc;
+
+    use datafusion::arrow::array::StringArray;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::arrow::record_batch::RecordBatch;
+
+    let plain = ourios_parquet::mined_records_to_batch(&records("a", 0..2)).expect("batch");
+    let wider = ourios_parquet::mined_records_to_batch(&records("a", 2..4)).expect("batch");
+    let mut fields: Vec<Field> = wider
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect();
+    fields.push(Field::new("future_column", DataType::Utf8, true));
+    let mut arrays = wider.columns().to_vec();
+    arrays.push(StdArc::new(StringArray::from(vec![Some("v"), None])));
+    let wider = RecordBatch::try_new(StdArc::new(Schema::new(fields)), arrays).expect("batch");
+    let tail = FakeTail {
+        raw_pages: vec![ipc_page(&plain), ipc_page(&wider)],
+        ..FakeTail::default()
+    };
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let querier = Querier::new(bucket.path()).with_tail(Arc::new(tail));
+
+    let result = run(&querier, "true | limit 10", None).await.expect("query");
+
+    assert_eq!(seqs(&result), [0, 1, 2, 3]);
+}

@@ -367,20 +367,20 @@ fn kept_cell(cells: &ArrayRef, i: usize) -> Option<Kept> {
     }
 }
 
-/// Why [`with_promoted_columns`] could not rebuild a batch.
+/// Why [`with_promoted_columns`] could not project a batch.
 #[derive(Debug)]
 pub enum ReprojectError {
     /// The batch is not in the record files' schema.
     Read(crate::reader::ReaderError),
-    /// The rebuilt batch failed the writer's checks.
-    Batch(crate::record_batch::BatchError),
+    /// The projected batch could not be assembled.
+    Arrow(arrow_schema::ArrowError),
 }
 
 impl std::fmt::Display for ReprojectError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Read(e) => write!(f, "read rows: {e}"),
-            Self::Batch(e) => write!(f, "rebuild rows: {e}"),
+            Self::Arrow(e) => write!(f, "project rows: {e}"),
         }
     }
 }
@@ -388,16 +388,16 @@ impl std::fmt::Display for ReprojectError {
 impl std::error::Error for ReprojectError {}
 
 /// `batch`, in the record files' schema, with the promoted columns of
-/// `promoted` added, as a file written under `promoted` would hold them.
-/// Every stored cell is kept as stored, one that does not decode included
-/// (RFC 0069 §3.2), so a reader degrades it as it would a file's; a
-/// promoted column projected from such a cell is `NULL`. The ingest
-/// position columns are kept when `batch` has them.
+/// `promoted` appended, as a file written under `promoted` would hold them.
+/// Every other column is `batch`'s own, untouched: no cell is decoded and
+/// re-encoded, and no writer check runs, so a cell that does not decode or
+/// a row a writer would refuse is degraded or rendered by the reader as a
+/// file's would be (RFC 0069 §3.2). A promoted column projected from an
+/// undecodable cell is `NULL`, and one `batch` already holds is replaced.
 ///
 /// # Errors
 ///
-/// [`ReprojectError`] when `batch` is not in the record schema or a row
-/// fails the writer's shape checks.
+/// [`ReprojectError`] when `batch` is not in the record schema.
 pub fn with_promoted_columns(
     batch: &RecordBatch,
     promoted: &crate::PromotedAttributes,
@@ -406,11 +406,20 @@ pub fn with_promoted_columns(
         crate::reader::batch_to_degraded_records(batch, 0, crate::reader::ShapeValidation::Skip)
             .map_err(ReprojectError::Read)?;
     let rows = rows_of(batch, decoded.records, &decoded.undecodable);
-    let ingest = if batch.schema().field_with_name(columns::INGEST_SEQ).is_ok() {
-        crate::record_batch::IngestColumns::Optional
-    } else {
-        crate::record_batch::IngestColumns::Omitted
-    };
-    crate::record_batch::mined_records_to_batch_in(&rows, promoted, ingest)
-        .map_err(ReprojectError::Batch)
+    let replaced: Vec<String> = promoted.column_names().collect();
+    let schema = batch.schema();
+    let (mut fields, mut arrays): (Vec<_>, Vec<_>) = schema
+        .fields()
+        .iter()
+        .zip(batch.columns())
+        .filter(|(field, _)| !replaced.contains(field.name()))
+        .map(|(field, cells)| (field.as_ref().clone(), cells.clone()))
+        .unzip();
+    fields.extend(promoted.fields());
+    arrays.extend(crate::record_batch::promoted_columns(&rows, promoted));
+    RecordBatch::try_new(
+        std::sync::Arc::new(arrow_schema::Schema::new(fields)),
+        arrays,
+    )
+    .map_err(ReprojectError::Arrow)
 }

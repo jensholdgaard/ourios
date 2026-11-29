@@ -94,22 +94,28 @@ pub(crate) fn mined_records_to_batch_in<R: Carried>(
     ingest: IngestColumns,
 ) -> Result<RecordBatch, BatchError> {
     let mut arrays = base_columns(records)?;
-    arrays.extend(project_promoted_columns(
-        records,
-        promoted.resource_keys(),
-        Family::Resource,
-    ));
-    arrays.extend(project_promoted_columns(
-        records,
-        promoted.log_keys(),
-        Family::Log,
-    ));
+    arrays.extend(promoted_columns(records, promoted));
     arrays.extend(ingest_position_columns(records, ingest));
     RecordBatch::try_new(
         with_ingest_columns(data_schema_with_promoted(promoted), ingest),
         arrays,
     )
     .map_err(BatchError::Arrow)
+}
+
+/// The promoted columns of `promoted` for `records`, in
+/// [`PromotedAttributes::fields`] order.
+pub(crate) fn promoted_columns<R: Carried>(
+    records: &[R],
+    promoted: &PromotedAttributes,
+) -> Vec<ArrayRef> {
+    let mut arrays = project_promoted_columns(records, promoted.resource_keys(), Family::Resource);
+    arrays.extend(project_promoted_columns(
+        records,
+        promoted.log_keys(),
+        Family::Log,
+    ));
+    arrays
 }
 
 fn base_columns<R: Carried>(records: &[R]) -> Result<Vec<ArrayRef>, BatchError> {

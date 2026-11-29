@@ -400,3 +400,58 @@ async fn a_tail_row_with_an_undecodable_cell_degrades_as_a_files_does() {
     let cells = rows.stats.undecodable_cells;
     assert_eq!((cells.attributes, cells.body), (1, 1));
 }
+
+/// `batch` with `column`'s cells replaced by `cells`.
+fn with_column(
+    batch: &datafusion::arrow::record_batch::RecordBatch,
+    column: &str,
+    cells: datafusion::arrow::array::ArrayRef,
+) -> datafusion::arrow::record_batch::RecordBatch {
+    let index = batch.schema().index_of(column).expect("column");
+    let mut arrays = batch.columns().to_vec();
+    arrays[index] = cells;
+    datafusion::arrow::record_batch::RecordBatch::try_new(batch.schema(), arrays).expect("batch")
+}
+
+/// A tail row a writer would refuse is still read as a file's would be: the
+/// tail's columns are scanned as they arrive, with no writer check. Here a
+/// lossy string row has no body and a clean one has too few separators; a
+/// count and a rows query over them both answer.
+#[tokio::test]
+async fn a_tail_row_a_writer_would_refuse_is_still_read() {
+    use std::sync::Arc as StdArc;
+
+    use crate::rfc0069_fixture as fixture;
+    use datafusion::arrow::array::{BinaryArray, BooleanArray};
+    use ourios_parquet::columns;
+
+    let rows: Vec<MinedRecord> = (0..3)
+        .map(|i| MinedRecord {
+            ingest_position: Some(IngestPosition {
+                group: LOG,
+                seq: i,
+                index: 0,
+            }),
+            ..fixture::record(i)
+        })
+        .collect();
+    let batch = ourios_parquet::mined_records_to_batch(&rows).expect("batch");
+    let bodies: BinaryArray = vec![Some(&b"line 0"[..]), None, Some(&b"line 2"[..])]
+        .into_iter()
+        .collect();
+    let batch = with_column(&batch, columns::BODY, StdArc::new(bodies));
+    let lossy = BooleanArray::from(vec![true, true, false]);
+    let batch = with_column(&batch, columns::LOSSY_FLAG, StdArc::new(lossy));
+    let tail = FakeTail {
+        raw_pages: vec![ipc_page(&batch)],
+        ..FakeTail::default()
+    };
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let querier = Querier::new(bucket.path()).with_tail(Arc::new(tail));
+
+    let count = run(&querier, "true | count", None).await.expect("count");
+    let rows = run(&querier, "true | limit 10", None).await.expect("rows");
+
+    assert_eq!(count.aggregate.expect("count")[0].count, 3);
+    assert_eq!(rows.records.len(), 3, "every row returned");
+}

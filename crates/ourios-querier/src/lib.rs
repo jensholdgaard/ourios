@@ -415,8 +415,9 @@ fn plan_filter(
 
 /// `mined` rendered against `registry` and the tail's `templates`, which
 /// can be newer than the stored map. With templates, only the definitions
-/// the rows use are copied, so the cost follows the result, not the
-/// tenant's template history.
+/// the rows use are built, each once, the stored one before the tail's, so
+/// the cost follows the result, not the tenant's or the tail's template
+/// count.
 fn rendered(
     mined: &[ourios_core::record::MinedRecord],
     registry: &TemplateRegistry,
@@ -425,16 +426,22 @@ fn rendered(
     if templates.is_empty() {
         return LogRow::from_records(mined, registry);
     }
+    let tail: std::collections::HashMap<(u64, u32), &str> = templates
+        .iter()
+        .map(|t| ((t.template_id, t.template_version), t.template.as_str()))
+        .collect();
     let mut used = TemplateRegistry::new();
     for record in mined {
         let key = (record.template_id, record.template_version);
-        if let (Some(tokens), std::collections::hash_map::Entry::Vacant(slot)) =
-            (registry.get(&key), used.entry(key))
-        {
-            slot.insert(tokens.clone());
+        if let std::collections::hash_map::Entry::Vacant(slot) = used.entry(key) {
+            if let Some(tokens) = registry.get(&key) {
+                slot.insert(tokens.clone());
+            } else if let Some(template) = tail.get(&key) {
+                slot.insert(ourios_miner::tree::parse_template(template));
+            }
         }
     }
-    LogRow::from_records(mined, &tail::registry_with(&used, templates))
+    LogRow::from_records(mined, &used)
 }
 
 /// The template map a query compiled against, and whether its predicate

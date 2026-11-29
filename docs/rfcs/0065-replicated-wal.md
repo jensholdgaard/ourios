@@ -284,6 +284,37 @@ a cluster normally sets them alike. The metrics that tune them are the
 group's leadership changes and term (§6.9): elections without a node
 failure mean the timings are too tight for the disk.
 
+A querier reads the tail (§6.7) under its own section:
+
+```yaml
+querier:
+  tail:
+    tail_peers: "${env:OURIOS_QUERIER_TAIL_PEERS}" # the tail pool: id=host:port,…
+    tls: { ... }                                   # client mTLS; RFC 0030's TlsSection leaves
+```
+
+The querier takes the voting layout (`peers`, `groups`,
+`replication_factor`) from the store's `wal/replicated/cluster.json`
+(§6.1), not from its own configuration, so its view of which group a
+tenant is in and which voters a group has cannot drift from the
+receivers'. It reads `tail_peers` from its own configuration because the
+tail pool is not recorded in the store, and it needs no `tail_replicas`:
+for each group it asks the tail peers in the group's rendezvous order
+(§6.1) until one hosts the group (§6.7). `tail_peers` has the
+receiver's format and may differ from it during a tail-pool change; a
+peer that does not host a group answers so, and the querier asks the
+next. `tls` holds the querier's client certificate, whose identity (a
+URI or DNS subject alternative name) a tail replica checks against its
+`tail_clients` (§6.8), and the CA it verifies the tail replicas
+against. Every leaf is `${env:VAR}`-substitutable, with bare env under
+`OURIOS_QUERIER_TAIL_*`. Classification under RFC 0004: `tail_peers`
+may change at any time; `tls` is credentials.
+
+A querier without `querier.tail` reads no tail. One whose store holds a
+replicated layout then refuses to start, naming the missing section,
+rather than answer every query without the acknowledged records not yet
+in the store (B14, B17).
+
 ## 4. Background — the Rust replication ecosystem
 
 Surveyed 2026-11-01 against §3, in the style of RFC 0008 §4. Versions
@@ -1152,6 +1183,19 @@ the mass-failover time and vote-log batching as tuning signals.
 >   counted on `ourios.wal.replication.stops`
 > - **And** a rotation fault that exhausts RFC 0052's budget stops the
 >   replica, counted once, as any other write fault does
+
+> **Scenario RFC0065.35 — a querier finds the tail from the store's layout (B14, B17)**
+> - **Given** a replicated cluster and a querier configured with only
+>   `querier.tail` (`tail_peers` and its client certificate)
+> - **When** it queries a tenant with records acknowledged but not yet
+>   published, while a tail-pool change has left a peer in its
+>   `tail_peers` that does not host the tenant's group
+> - **Then** it finds the group and its voters from the store's
+>   `cluster.json`, the group's cut through its `formed.json` log id, and
+>   returns those records, asking the next tail peer in rendezvous order
+>   when one does not host the group
+> - **And** a querier without `querier.tail` over a store holding a
+>   replicated layout refuses to start, naming the missing section
 
 ## 6. Proposed design
 
@@ -2286,7 +2330,10 @@ never count toward an ack (learners, under §4.3's shape).
   its last refreshed map and alias state (RFC 0060) for nothing but
   aliases, since the Parquet it would apply to is reported
   unavailable.
-- **The querier's read**, per group the query's tenant is in:
+- **The querier's read**, per group the query's tenant is in, the group
+  taken from the store's voting layout (§3.8) and its log id from the
+  group's `formed.json` (§6.1), which names the log whose
+  `checkpoint.json` holds the group's cut:
   1. read the group's checkpoint `c`;
   2. list the tenant's Parquet files as today (`file_set.rs`);
   3. call `Tail` on any tail replica of the group with `from = c`; it
@@ -2800,6 +2847,9 @@ from rows.
   RFC0009.2's, on files written with and without the ingest columns.
 - RFC0065.34: group-log tests beside the storage telemetry tests,
   arming RFC 0052's rotation fault injection on the group's WAL.
+- RFC0065.35: a querier configuration test in `ourios-server` beside the
+  replicated configuration tests, and a served-binary read through a
+  querier holding only `querier.tail`, with one stale tail peer.
 - RFC0065.31's lock arms (two replicated starts, a crashed
   bootstrapper, a deletion with groups holding blocks): the in-process
   cluster on the in-memory store, with failpoints between the lock,

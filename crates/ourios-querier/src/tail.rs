@@ -201,15 +201,19 @@ impl crate::Querier {
                 deduplicated: Some(frame(ctx, None, tail, tenant)?),
             });
         }
-        let schema = crate::exec::infer_logs_schema(ctx, &urls, &self.promoted, tenant).await?;
-        let split = if schema.field_with_name(columns::INGEST_SEQ).is_ok() {
-            crate::overlap::split(ctx, urls, &tail).await
-        } else {
-            crate::overlap::Split {
-                plain: urls,
-                deduplicated: Vec::new(),
-            }
-        };
+        let (schema, split) = crate::exec::in_infer_schema_phase(tenant, async {
+            let schema = crate::exec::union_schema(ctx, &urls, &self.promoted).await?;
+            let split = if schema.field_with_name(columns::INGEST_SEQ).is_ok() {
+                crate::overlap::split(ctx, urls, &tail).await
+            } else {
+                crate::overlap::Split {
+                    plain: urls,
+                    deduplicated: Vec::new(),
+                }
+            };
+            Ok((schema, split))
+        })
+        .await?;
         let plain = listing(ctx, "logs", split.plain, &schema).await?;
         let positioned = listing(ctx, "logs_positioned", split.deduplicated, &schema).await?;
         let deduplicated = match (positioned, tail.is_empty()) {
@@ -308,19 +312,49 @@ impl Inputs {
     where
         F: Fn(DataFrame) -> Result<Option<DataFrame>, QueryError>,
     {
-        let plain = self.plain.map(&filter).transpose()?.flatten();
-        let deduplicated = match self.deduplicated.map(&filter).transpose()?.flatten() {
-            Some(df) => Some(deduplicated(df)?),
+        // One scan of both would see every column either has, so a filter
+        // compiles the same on each side: a column only one side carries,
+        // a promotion only the tail has yet, reads as NULL on the other.
+        let (plain, deduplicated) = match (self.plain, self.deduplicated) {
+            (Some(plain), Some(deduplicated)) => {
+                let deduplicated = typed_as(deduplicated, &plain)?;
+                let plain = padded(plain, &deduplicated)?;
+                let deduplicated = padded(deduplicated, &plain)?;
+                (Some(plain), Some(deduplicated))
+            }
+            sides => sides,
+        };
+        let plain = plain.map(&filter).transpose()?.flatten();
+        let deduplicated = match deduplicated.map(&filter).transpose()?.flatten() {
+            Some(df) => Some(self::deduplicated(df)?),
             None => None,
         };
         match (plain, deduplicated) {
             (Some(plain), Some(deduplicated)) => {
-                let deduplicated = typed_as(deduplicated, &plain)?;
                 plain.union_by_name(deduplicated).map(Some).map_err(storage)
             }
             (one, other) => Ok(one.or(other)),
         }
     }
+}
+
+/// `df` with a typed NULL column for each column of `other` it lacks.
+fn padded(df: DataFrame, other: &DataFrame) -> Result<DataFrame, QueryError> {
+    let missing: Vec<_> = other
+        .schema()
+        .fields()
+        .iter()
+        .filter(|field| {
+            df.schema()
+                .field_with_unqualified_name(field.name())
+                .is_err()
+        })
+        .cloned()
+        .collect();
+    missing.into_iter().try_fold(df, |df, field| {
+        let null = datafusion::scalar::ScalarValue::try_from(field.data_type()).map_err(storage)?;
+        df.with_column(field.name(), lit(null)).map_err(storage)
+    })
 }
 
 /// The scan's input: the Parquet `listing`, the tenant's `tail` rows, or

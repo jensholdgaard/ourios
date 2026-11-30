@@ -834,3 +834,50 @@ async fn files_sharing_positions_count_once_beside_one_that_shares_none() {
 
     assert_eq!(count.aggregate.expect("count")[0].count, 8 + 3);
 }
+
+/// A tail row carrying `input_tokens` as an integer.
+fn with_tokens(seq: u64, tokens: i64) -> MinedRecord {
+    use ourios_core::otlp::any_value::Value;
+    use ourios_core::otlp::{AnyValue, KeyValue};
+
+    let mut record = positioned("a", seq);
+    record.attributes.push(KeyValue {
+        key: "input_tokens".to_owned(),
+        value: Some(AnyValue {
+            value: Some(Value::IntValue(tokens)),
+        }),
+        ..Default::default()
+    });
+    record
+}
+
+/// RFC 0065 §6.7 with RFC 0042: a newly promoted column only the tail
+/// carries filters numerically across files and tail alike, as one scan
+/// of both would. The files written before the promotion read it as
+/// absent, whichever side of the dedup split they land on.
+#[tokio::test]
+async fn a_promotion_only_the_tail_carries_filters_across_files_and_tail() {
+    use ourios_parquet::{PromotedClass, PromotedKey};
+
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let store = Store::local(bucket.path()).expect("store");
+    publish(&store, &records("a", 0..3));
+    publish(&store, &records("a", 3..6));
+    let tail = FakeTail::with_rows(vec![with_tokens(10, 20), with_tokens(11, 5)]);
+    let promoted = PromotedAttributes::new_typed(
+        [],
+        [PromotedKey {
+            key: "input_tokens".into(),
+            class: PromotedClass::I64,
+        }],
+    );
+    let querier = Querier::new(bucket.path())
+        .with_promoted_attributes(promoted)
+        .with_tail(Arc::new(tail));
+
+    let count = run(&querier, "attr.input_tokens >= 10 | count", None)
+        .await
+        .expect("a numeric filter on the promoted column");
+
+    assert_eq!(count.aggregate.expect("count")[0].count, 1);
+}

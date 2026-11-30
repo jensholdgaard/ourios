@@ -168,15 +168,14 @@ async fn register(
     ctx.table(name).await.map_err(storage_err)
 }
 
-/// The data path's [`union_schema`], as the RFC 0038 §3.7.2 `infer schema`
-/// phase: every resolved file's `HEAD` and footer read happen here, before
-/// the scan, and would otherwise sit under the query's root with no span.
-pub(crate) async fn infer_logs_schema(
-    ctx: &SessionContext,
-    urls: &[ListingTableUrl],
-    promoted: &PromotedAttributes,
-    tenant: &TenantId,
-) -> Result<datafusion::arrow::datatypes::Schema, QueryError> {
+/// `work` as the RFC 0038 §3.7.2 `infer schema` phase: the data path's
+/// [`union_schema`] and the footer reads that choose what goes through
+/// position dedup happen here, before the scan, and would otherwise sit
+/// under the query's root with no span.
+pub(crate) async fn in_infer_schema_phase<T, F>(tenant: &TenantId, work: F) -> Result<T, QueryError>
+where
+    F: std::future::Future<Output = Result<T, QueryError>>,
+{
     let span = tracing::info_span!(
         "infer schema",
         otel.kind = "internal",
@@ -186,8 +185,7 @@ pub(crate) async fn infer_logs_schema(
     );
     // Boxed: the phase wrappers inline the whole inference into every
     // query future that awaits it.
-    let inferred = Box::pin(union_schema(ctx, urls, promoted));
-    crate::phase::in_phase_async(&span, inferred)
+    crate::phase::in_phase_async(&span, Box::pin(work))
         .await
         .inspect_err(|e| {
             ourios_core::telemetry::record_span_error(&span, crate::template_map::error_type(e));

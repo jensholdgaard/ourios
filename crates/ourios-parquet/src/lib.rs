@@ -41,12 +41,16 @@ pub mod manifest;
 mod panic_boundary;
 mod parquet_io;
 pub mod partition;
+pub mod positions;
 pub mod promoted;
 pub mod reader;
 pub mod record_batch;
 mod row;
 pub mod store;
 pub mod writer;
+
+#[cfg(test)]
+mod test_records;
 
 pub use audit_reader::{AuditReader, AuditReaderError};
 pub use audit_record_batch::{AuditBatchError, audit_events_to_batch};

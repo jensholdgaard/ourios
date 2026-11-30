@@ -446,3 +446,19 @@ async fn hosts_share_reads_evenly_across_demotion_expiries() {
         "{served:?} reads across {reads}"
     );
 }
+
+/// Reads of one group dispatched together, before any completes, start at
+/// different hosts: the turn is taken when a read starts, not when it ends.
+#[test]
+fn reads_dispatched_together_start_at_each_host_in_turn() {
+    let hosts = ["t1", "t2", "t3"];
+    let reader = reader(Store::in_memory(), &hosts.map(|id| (id, "127.0.0.1:1")));
+
+    let firsts: Vec<String> = (0..6).map(|_| reader.candidates(0).remove(0)).collect();
+
+    let (once, twice) = firsts.split_at(3);
+    let mut seen = once.to_vec();
+    seen.sort_unstable();
+    assert_eq!(seen, hosts, "each host starts one of the first three reads");
+    assert_eq!(once, twice, "then the same turn again");
+}

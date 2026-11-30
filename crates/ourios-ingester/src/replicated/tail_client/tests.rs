@@ -412,3 +412,92 @@ async fn a_peer_that_cannot_answer_does_not_skew_the_hosts() {
     let (first, second) = (first_seen.asked(), second_seen.asked());
     assert!(first.abs_diff(second) <= 1, "{first} and {second} reads");
 }
+
+/// #1438: rotation follows the peer that served last, not a count over a
+/// host list whose length changes as a failed peer's demotion expires, so
+/// three hosts beside an unreachable peer share reads evenly across many
+/// cooldowns.
+#[tokio::test]
+async fn hosts_share_reads_evenly_across_demotion_expiries() {
+    let (first, first_seen, _f) = peer(Answer::Hosts);
+    let (second, second_seen, _s) = peer(Answer::Hosts);
+    let (third, third_seen, _t) = peer(Answer::Hosts);
+    let reader = reader(
+        store(),
+        &[
+            ("t0", "127.0.0.1:1"),
+            ("t1", &first),
+            ("t2", &second),
+            ("t3", &third),
+        ],
+    );
+    let cuts = reader.cuts("acme").await.expect("cuts");
+    let reads = 6 * usize::try_from(ABSENT_FOR_READS).expect("small");
+
+    for _ in 0..reads {
+        reader.read("acme", &cuts, None).await.expect("read");
+    }
+
+    let served = [first_seen.asked(), second_seen.asked(), third_seen.asked()];
+    let (fewest, most) = (served.iter().min(), served.iter().max());
+    assert!(
+        most.zip(fewest)
+            .is_some_and(|(most, fewest)| most - fewest <= 1),
+        "{served:?} reads across {reads}"
+    );
+}
+
+/// Reads of one group dispatched together, before any completes, start at
+/// different hosts: the turn is taken when a read starts, not when it ends.
+#[test]
+fn reads_dispatched_together_start_at_each_host_in_turn() {
+    let hosts = ["t1", "t2", "t3"];
+    let reader = reader(Store::in_memory(), &hosts.map(|id| (id, "127.0.0.1:1")));
+
+    let firsts: Vec<String> = (0..6)
+        .map(|_| reader.next_peer(0, &[]).expect("a host"))
+        .collect();
+
+    let (once, twice) = firsts.split_at(3);
+    let mut seen = once.to_vec();
+    seen.sort_unstable();
+    assert_eq!(seen, hosts, "each host starts one of the first three reads");
+    assert_eq!(once, twice, "then the same turn again");
+}
+
+/// #1438 under overlapping reads: batches of reads dispatched before any
+/// answers, the unreachable peer's reads falling back to the next host,
+/// across many demotion expiries. Every attempt, a fallback included,
+/// takes a turn from the one rotation, so the healthy hosts' shares stay
+/// within one read of each other.
+#[test]
+fn fallbacks_take_turns_from_the_one_rotation() {
+    let ids = ["u", "a", "b", "c"];
+    let reader = reader(Store::in_memory(), &ids.map(|id| (id, "127.0.0.1:1")));
+    let mut served = std::collections::BTreeMap::<String, usize>::new();
+    let rounds = 12 * usize::try_from(ABSENT_FOR_READS).expect("small");
+
+    for _ in 0..rounds {
+        let batch: Vec<String> = (0..8)
+            .map(|_| reader.next_peer(0, &[]).expect("a peer"))
+            .collect();
+        for first in batch {
+            let host = if first == "u" {
+                reader.lost(0, "u");
+                reader.next_peer(0, &["u".to_owned()]).expect("a host")
+            } else {
+                first
+            };
+            reader.found(0, &host);
+            *served.entry(host).or_default() += 1;
+        }
+    }
+
+    let shares: Vec<usize> = ["a", "b", "c"].iter().map(|h| served[*h]).collect();
+    let (fewest, most) = (shares.iter().min(), shares.iter().max());
+    assert!(
+        most.zip(fewest)
+            .is_some_and(|(most, fewest)| most - fewest <= 1),
+        "{shares:?}"
+    );
+}

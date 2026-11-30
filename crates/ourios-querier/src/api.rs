@@ -315,6 +315,9 @@ pub enum QueryError {
     /// A group the tenant is in has a tail that cannot be read (RFC 0065
     /// §6.7). The query fails rather than return fewer records.
     TailUnavailable { group: u32 },
+    /// The replicated layout cannot be read, so no group's tail is known
+    /// (RFC 0065 §3.8): the query fails rather than answer without it.
+    TailLayoutUnavailable,
 }
 
 impl std::fmt::Display for QueryError {
@@ -331,6 +334,9 @@ impl std::fmt::Display for QueryError {
             }
             Self::TailUnavailable { group } => {
                 write!(f, "the tail of group {group} cannot be read")
+            }
+            Self::TailLayoutUnavailable => {
+                write!(f, "the replicated layout cannot be read, so no tail can be")
             }
         }
     }

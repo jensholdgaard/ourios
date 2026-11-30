@@ -185,6 +185,53 @@ impl From<TailError> for Failure {
 }
 
 impl crate::Querier {
+    /// The scan's inputs over the listing `urls` and the `tail` rows. Every
+    /// file's footer is read for the schema; only when the files carry
+    /// positions are they read again, to choose what goes through dedup.
+    pub(crate) async fn scan_inputs(
+        &self,
+        ctx: &SessionContext,
+        urls: Vec<ListingTableUrl>,
+        tail: Vec<RecordBatch>,
+        tenant: &TenantId,
+    ) -> Result<Inputs, QueryError> {
+        if urls.is_empty() {
+            return Ok(Inputs {
+                plain: None,
+                deduplicated: Some(frame(ctx, None, tail, tenant)?),
+            });
+        }
+        let (schema, split) = crate::exec::in_infer_schema_phase(tenant, async {
+            let schema = crate::exec::union_schema(ctx, &urls, &self.promoted).await?;
+            let split = if schema.field_with_name(columns::INGEST_SEQ).is_ok() {
+                crate::overlap::split(ctx, urls, &tail).await
+            } else {
+                crate::overlap::Split {
+                    plain: urls,
+                    deduplicated: Vec::new(),
+                }
+            };
+            Ok((schema, split))
+        })
+        .await?;
+        let plain = listing(ctx, "logs", split.plain, &schema).await?;
+        let positioned = listing(ctx, "logs_positioned", split.deduplicated, &schema).await?;
+        let deduplicated = match (positioned, tail.is_empty()) {
+            (None, true) => None,
+            (positioned, _) => Some(frame(ctx, positioned, tail, tenant)?),
+        };
+        let plain = match (plain, &deduplicated) {
+            // A union lies above it, so each row is located where it is read.
+            (Some(plain), Some(_)) => Some(crate::degraded::located(plain)?),
+            (Some(plain), None) => Some(frame(ctx, Some(plain), Vec::new(), tenant)?),
+            (None, _) => None,
+        };
+        Ok(Inputs {
+            plain,
+            deduplicated,
+        })
+    }
+
     /// §6.7 step 1: the tenant's groups' cuts, read before the listing;
     /// `None` without a tail.
     pub(crate) async fn tail_cuts(&self, tenant: &TenantId) -> Result<Option<Cuts>, Failure> {
@@ -235,10 +282,85 @@ impl crate::Querier {
     }
 }
 
+/// A scan's inputs (§6.7 step 4): the files no other input can share a
+/// position with, scanned as they are, and the files that can, with the
+/// tail rows, which go through dedup by position.
+pub(crate) struct Inputs {
+    plain: Option<DataFrame>,
+    deduplicated: Option<DataFrame>,
+}
+
+async fn listing(
+    ctx: &SessionContext,
+    name: &str,
+    urls: Vec<ListingTableUrl>,
+    schema: &datafusion::arrow::datatypes::Schema,
+) -> Result<Option<DataFrame>, QueryError> {
+    if urls.is_empty() {
+        return Ok(None);
+    }
+    crate::exec::union_table(ctx, name, urls, schema.clone())
+        .await
+        .map(Some)
+}
+
+impl Inputs {
+    /// Both inputs under `filter`, the deduplicated one counted once per
+    /// position, joined by column name; `None` when `filter` proves both
+    /// empty.
+    pub(crate) fn filtered<F>(self, filter: F) -> Result<Option<DataFrame>, QueryError>
+    where
+        F: Fn(DataFrame) -> Result<Option<DataFrame>, QueryError>,
+    {
+        // One scan of both would see every column either has, so a filter
+        // compiles the same on each side: a column only one side carries,
+        // a promotion only the tail has yet, reads as NULL on the other.
+        let (plain, deduplicated) = match (self.plain, self.deduplicated) {
+            (Some(plain), Some(deduplicated)) => {
+                let deduplicated = typed_as(deduplicated, &plain)?;
+                let plain = padded(plain, &deduplicated)?;
+                let deduplicated = padded(deduplicated, &plain)?;
+                (Some(plain), Some(deduplicated))
+            }
+            sides => sides,
+        };
+        let plain = plain.map(&filter).transpose()?.flatten();
+        let deduplicated = match deduplicated.map(&filter).transpose()?.flatten() {
+            Some(df) => Some(self::deduplicated(df)?),
+            None => None,
+        };
+        match (plain, deduplicated) {
+            (Some(plain), Some(deduplicated)) => {
+                plain.union_by_name(deduplicated).map(Some).map_err(storage)
+            }
+            (one, other) => Ok(one.or(other)),
+        }
+    }
+}
+
+/// `df` with a typed NULL column for each column of `other` it lacks.
+fn padded(df: DataFrame, other: &DataFrame) -> Result<DataFrame, QueryError> {
+    let missing: Vec<_> = other
+        .schema()
+        .fields()
+        .iter()
+        .filter(|field| {
+            df.schema()
+                .field_with_unqualified_name(field.name())
+                .is_err()
+        })
+        .cloned()
+        .collect();
+    missing.into_iter().try_fold(df, |df, field| {
+        let null = datafusion::scalar::ScalarValue::try_from(field.data_type()).map_err(storage)?;
+        df.with_column(field.name(), lit(null)).map_err(storage)
+    })
+}
+
 /// The scan's input: the Parquet `listing`, the tenant's `tail` rows, or
 /// both by column name. A tail row of another tenant is dropped, whatever
 /// the source returned.
-pub(crate) fn frame(
+fn frame(
     ctx: &SessionContext,
     listing: Option<DataFrame>,
     tail: Vec<RecordBatch>,
@@ -320,7 +442,7 @@ const POSITION_RANK: &str = "__ourios_position_rank";
 /// published file both hold, or two live files hold, counts once. Rows
 /// without a position, from the local backend, pass unchanged, and a scan
 /// with no position columns at all is returned as it is.
-pub(crate) fn deduplicated(df: DataFrame) -> Result<DataFrame, QueryError> {
+fn deduplicated(df: DataFrame) -> Result<DataFrame, QueryError> {
     if !positioned(&df) {
         return Ok(df);
     }

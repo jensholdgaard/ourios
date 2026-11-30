@@ -226,10 +226,9 @@ async fn audit_dataframe(
 ) -> Result<(SessionContext, datafusion::prelude::DataFrame), QueryError> {
     let ctx = crate::exec::session();
     let urls = audit_table_urls(&ctx, backend, files)?;
-    // Bare inference is an explicit choice here: audit files share one
-    // schema by construction — see `SchemaMode::Infer` (epic #745
-    // wave 2).
-    let base = crate::register_listing_table(&ctx, "audit", urls, crate::SchemaMode::Infer)
+    // First-file inference is an explicit choice here: audit files share
+    // one schema by construction (epic #745 wave 2).
+    let base = crate::register_listing_table(&ctx, "audit", urls)
         .await?
         .filter(col(audit_columns::TENANT_ID).eq(lit(tenant.as_str())))
         .map_err(storage_err)?;

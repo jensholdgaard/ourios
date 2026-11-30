@@ -108,6 +108,7 @@ mod file_set;
 #[doc(hidden)]
 pub mod fuzzing;
 mod listed_sizes;
+mod overlap;
 #[cfg(test)]
 mod stale_resolution_tests;
 mod stats;
@@ -985,21 +986,12 @@ impl Querier {
             .after_tail_read(ctx, tenant, tail.as_ref(), (acquired, body))
             .await?;
         let files_opened = urls.len() as u64;
-
-        // Union schema + promoted no-coercion adapter — the rationale
-        // lives on `SchemaMode::Union` (epic #745 wave 2).
-        let listing = if urls.is_empty() {
-            None
-        } else {
-            Some(register_logs_table(ctx, urls, &self.promoted, tenant).await?)
-        };
-        let base = tail::frame(ctx, listing, tail_rows, tenant)?;
-        let mut result = match build_filter(base, registry.as_ref())? {
+        let inputs = self.scan_inputs(ctx, urls, tail_rows, tenant).await?;
+        let mut result = match inputs.filtered(|df| build_filter(df, registry.as_ref()))? {
             // A provably-empty filter (absent OPTIONAL column) ⇒ no scan. The
             // files were still opened: schema inference read every footer.
             None => empty_result(terminal.aggregate()),
             Some(df) => {
-                let df = tail::deduplicated(df)?;
                 self.run_terminal(ctx, df, tenant, terminal, rendering)
                     .await?
             }

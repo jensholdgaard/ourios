@@ -82,3 +82,118 @@ fn files_overlap_where_a_group_and_a_sequence_range_meet() {
     }
     assert!(!FilePositions::None.overlaps(&FilePositions::Unknown));
 }
+
+/// A file of only the two position columns, `rows` in order, written with
+/// `props`: the footer shapes the writers can produce, and some they do not.
+fn footer_file(
+    store: &Store,
+    key: &str,
+    rows: &[Option<(u32, u64)>],
+    props: parquet::file::properties::WriterProperties,
+) {
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
+    use arrow_schema::{DataType, Field, Schema};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(crate::columns::INGEST_GROUP, DataType::UInt32, true),
+        Field::new(crate::columns::INGEST_SEQ, DataType::UInt64, true),
+    ]));
+    let groups: UInt32Array = rows.iter().map(|row| row.map(|(group, _)| group)).collect();
+    let seqs: UInt64Array = rows.iter().map(|row| row.map(|(_, seq)| seq)).collect();
+    let columns: Vec<ArrayRef> = vec![Arc::new(groups), Arc::new(seqs)];
+    let batch = RecordBatch::try_new(Arc::clone(&schema), columns).expect("batch");
+    let mut bytes = Vec::new();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut bytes, schema, Some(props)).expect("writer");
+    writer.write(&batch).expect("write");
+    writer.close().expect("close");
+    store.put_blocking(key, bytes).expect("put");
+}
+
+fn row_groups_of(rows: usize) -> parquet::file::properties::WriterProperties {
+    parquet::file::properties::WriterProperties::builder()
+        .set_max_row_group_row_count(Some(rows))
+        .build()
+}
+
+fn positions_of(store: &Store, key: &str) -> FilePositions {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(object_positions(store, key))
+        .expect("positions")
+}
+
+/// Whether some span holds `(group, seq)`.
+fn covers(positions: &FilePositions, (group, seq): (u32, u64)) -> bool {
+    let FilePositions::Spans(spans) = positions else {
+        return matches!(positions, FilePositions::Unknown);
+    };
+    spans
+        .iter()
+        .any(|span| span.groups.contains(&group) && span.seqs.contains(&seq))
+}
+
+proptest::proptest! {
+    /// Every written position lies in a span of its file, whichever row
+    /// group holds it, so a file sharing any one position with it, the
+    /// last row group's included, overlaps it.
+    #[test]
+    fn every_written_position_is_covered_and_overlaps(
+        rows in proptest::collection::vec((0_u32..4, 0_u64..1_000), 1..60),
+        row_group in 1_usize..8,
+        shared in proptest::prelude::any::<proptest::sample::Index>(),
+    ) {
+        let store = Store::in_memory();
+        let written: Vec<_> = rows.iter().copied().map(Some).collect();
+        footer_file(&store, "file", &written, row_groups_of(row_group));
+        let positions = positions_of(&store, "file");
+
+        for &row in &rows {
+            proptest::prop_assert!(covers(&positions, row), "{row:?} in {positions:?}");
+        }
+        let one = rows[shared.index(rows.len())];
+        footer_file(&store, "other", &[Some(one)], row_groups_of(1));
+        let other = positions_of(&store, "other");
+        proptest::prop_assert!(positions.overlaps(&other), "{one:?}: {positions:?}");
+    }
+}
+
+/// A footer without statistics for the position columns cannot bound
+/// them: `Unknown`, which meets every positioned file, never `None`.
+#[test]
+fn missing_statistics_are_unknown_not_empty() {
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+    let store = Store::in_memory();
+    let props = WriterProperties::builder()
+        .set_statistics_enabled(EnabledStatistics::None)
+        .build();
+    footer_file(&store, "file", &[Some((1, 5))], props);
+
+    assert_eq!(positions_of(&store, "file"), FilePositions::Unknown);
+}
+
+/// Rows without a position are never deduplicated: a row group of them
+/// alone adds no span, and beside positioned rows the span bounds only
+/// the positioned ones.
+#[test]
+fn null_positions_add_no_span() {
+    let store = Store::in_memory();
+    footer_file(&store, "nulls", &[None, None], row_groups_of(8));
+    footer_file(
+        &store,
+        "mixed",
+        &[None, Some((2, 7)), None, None, Some((2, 9))],
+        row_groups_of(2),
+    );
+
+    assert_eq!(positions_of(&store, "nulls"), FilePositions::None);
+    assert_eq!(
+        positions_of(&store, "mixed"),
+        FilePositions::Spans(vec![span(2..=2, 7..=7), span(2..=2, 9..=9)])
+    );
+}

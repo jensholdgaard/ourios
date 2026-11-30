@@ -19,6 +19,7 @@
 //! bind a listener, serve it with `ourios_serving::serve::serve_http`,
 //! and expose the bound address + a `shutdown()` future over a `watch` channel.
 
+use crate::tail_source::NoReplicatedLayout;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -111,8 +112,10 @@ pub struct QuerierConfig {
 }
 
 /// The query engine `config` describes: its store, promoted attributes and,
-/// with `querier.tail`, the replicated WAL's tail.
-fn querier_from(config: &QuerierConfig) -> Result<Querier, String> {
+/// with `querier.tail`, the replicated WAL's tail. Without it, a store
+/// holding a replicated WAL refuses the start, and every query checks again
+/// that none has appeared (RFC 0065 §3.8).
+async fn querier_from(config: &QuerierConfig) -> Result<Querier, String> {
     // Pre-create the local store root (the read paths already treat a missing
     // dir as empty, so this is not about query correctness): it surfaces a
     // permission/creation problem at startup rather than later, and matches the
@@ -124,10 +127,19 @@ fn querier_from(config: &QuerierConfig) -> Result<Querier, String> {
     let querier = Querier::from_store_config(&config.store)
         .map_err(|e| format!("build querier store: {e}"))?
         .with_promoted_attributes(config.promoted.clone());
-    Ok(match &config.tail {
-        Some(tail) => querier.with_tail(Arc::new(replicated_tail(&config.store, tail)?)),
-        None => querier,
-    })
+    if let Some(tail) = &config.tail {
+        return Ok(querier.with_tail(Arc::new(replicated_tail(&config.store, tail)?)));
+    }
+    let check = NoReplicatedLayout::new(querier_store(&config.store, "querier")?);
+    check.at_start().await?;
+    Ok(querier.with_no_tail_check(Arc::new(check)))
+}
+
+fn querier_store(store: &StoreConfig, section: &str) -> Result<ourios_parquet::Store, String> {
+    Ok(store
+        .open()
+        .map_err(|e| format!("{section}: open store: {e}"))?
+        .with_caller(ourios_parquet::Caller::Querier))
 }
 
 /// The tail reader `tail` configures, over `store`'s replicated layout.
@@ -135,11 +147,7 @@ fn replicated_tail(
     store: &StoreConfig,
     tail: &crate::config::wal::QuerierTail,
 ) -> Result<crate::tail_source::ReplicatedTail, String> {
-    let store = store
-        .open()
-        .map_err(|e| format!("querier.tail: open store: {e}"))?
-        .with_caller(ourios_parquet::Caller::Querier);
-    crate::tail_source::ReplicatedTail::new(store, tail)
+    crate::tail_source::ReplicatedTail::new(querier_store(store, "querier.tail")?, tail)
 }
 
 /// A running querier role: the resolved bound address plus the handle to shut
@@ -484,7 +492,7 @@ fn router_from_querier(
 ///
 /// A `String` describing a store-root creation, bind, or `local_addr` failure.
 pub async fn serve(config: QuerierConfig) -> Result<QuerierHandle, String> {
-    let querier = querier_from(&config)?;
+    let querier = querier_from(&config).await?;
 
     let listener = TcpListener::bind(config.http_addr)
         .await

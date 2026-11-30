@@ -271,17 +271,69 @@ fn rfc0065_35_a_querier_finds_the_tail_from_the_stores_layout() {
     );
 }
 
+/// A querier on `root` with no `querier.tail`.
+fn untailed_querier(root: &std::path::Path) -> ourios_server::querier::QuerierConfig {
+    ourios_server::querier::QuerierConfig {
+        http_addr: "127.0.0.1:0".parse().expect("addr"),
+        http_tls: None,
+        store: ourios_parquet::StoreConfig::Local(root.to_path_buf()),
+        mcp_enabled: false,
+        auth: ourios_serving::AuthResolver::static_only(None),
+        default_window_nanos: 3600 * 1_000_000_000,
+        promoted: ourios_parquet::PromotedAttributes::default(),
+        template_map_refresh: None,
+        tail: None,
+    }
+}
+
+/// Write a replicated WAL's layout into the store at `root`, as the first
+/// replicated receiver does.
+async fn write_layout(root: &std::path::Path) {
+    use ourios_ingester::replicated::layout::{LAYOUT_KEY, VotingLayout};
+    let groups = std::num::NonZeroU32::new(1).expect("one");
+    let layout = VotingLayout::new(["v1", "v2", "v3"], groups, 3)
+        .encode()
+        .expect("encode");
+    ourios_parquet::Store::local(root)
+        .expect("store")
+        .put(LAYOUT_KEY, layout)
+        .await
+        .expect("layout");
+}
+
 /// Scenario RFC0065.35 — a querier without `querier.tail` over a store
 /// holding a replicated layout refuses to start, and one started before
 /// the layout was written fails its queries naming the section once it
-/// appears; a denied layout read fails the query.
-#[test]
-#[ignore = "RFC0065.35 stub — implemented with the querier's tail configuration (T3d)"]
-fn rfc0065_35_a_querier_without_tail_config_refuses_a_replicated_store() {
-    todo!(
-        "RFC0065.35 — refuse to start, then fail queries once the layout appears, \
-         naming `querier.tail`; a denied read is an error"
-    );
+/// appears. A denied layout read failing the query is covered in
+/// `tail_source`'s unit tests, since a local store cannot deny one.
+#[tokio::test]
+async fn rfc0065_35_a_querier_without_tail_config_refuses_a_replicated_store() {
+    let early = tempfile::TempDir::new().expect("temp");
+    let handle = ourios_server::querier::serve(untailed_querier(early.path()))
+        .await
+        .expect("no layout yet: the querier starts");
+    let query = || {
+        reqwest::Client::new()
+            .post(format!("http://{}/v1/query", handle.http_addr))
+            .header("x-ourios-tenant", "acme")
+            .body("true | count")
+            .send()
+    };
+    let before = query().await.expect("query");
+    assert!(before.status().is_success(), "{}", before.status());
+
+    write_layout(early.path()).await;
+    let after = query().await.expect("query");
+    let status = after.status();
+    let body = after.text().await.expect("body");
+    assert!(!status.is_success(), "{status}: {body}");
+    assert!(body.contains("querier.tail"), "{body}");
+    handle.shutdown().await.ok();
+
+    let Err(refusal) = ourios_server::querier::serve(untailed_querier(early.path())).await else {
+        panic!("a querier without querier.tail refuses a replicated store");
+    };
+    assert!(refusal.contains("querier.tail"), "{refusal}");
 }
 
 /// Scenario RFC0065.14 — the same holds for `parquet_unavailable` during a

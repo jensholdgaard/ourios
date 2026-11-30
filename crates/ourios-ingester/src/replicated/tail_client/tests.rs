@@ -412,3 +412,37 @@ async fn a_peer_that_cannot_answer_does_not_skew_the_hosts() {
     let (first, second) = (first_seen.asked(), second_seen.asked());
     assert!(first.abs_diff(second) <= 1, "{first} and {second} reads");
 }
+
+/// #1438: rotation follows the peer that served last, not a count over a
+/// host list whose length changes as a failed peer's demotion expires, so
+/// three hosts beside an unreachable peer share reads evenly across many
+/// cooldowns.
+#[tokio::test]
+async fn hosts_share_reads_evenly_across_demotion_expiries() {
+    let (first, first_seen, _f) = peer(Answer::Hosts);
+    let (second, second_seen, _s) = peer(Answer::Hosts);
+    let (third, third_seen, _t) = peer(Answer::Hosts);
+    let reader = reader(
+        store(),
+        &[
+            ("t0", "127.0.0.1:1"),
+            ("t1", &first),
+            ("t2", &second),
+            ("t3", &third),
+        ],
+    );
+    let cuts = reader.cuts("acme").await.expect("cuts");
+    let reads = 6 * usize::try_from(ABSENT_FOR_READS).expect("small");
+
+    for _ in 0..reads {
+        reader.read("acme", &cuts, None).await.expect("read");
+    }
+
+    let served = [first_seen.asked(), second_seen.asked(), third_seen.asked()];
+    let (fewest, most) = (served.iter().min(), served.iter().max());
+    assert!(
+        most.zip(fewest)
+            .is_some_and(|(most, fewest)| most - fewest <= 1),
+        "{served:?} reads across {reads}"
+    );
+}

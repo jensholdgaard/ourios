@@ -55,6 +55,7 @@ mod map_refresh;
 mod phase;
 mod plan;
 mod schema_adapt;
+pub mod tail;
 mod template_map;
 #[cfg(feature = "testing")]
 mod template_map_hooks;
@@ -107,6 +108,7 @@ mod file_set;
 #[doc(hidden)]
 pub mod fuzzing;
 mod listed_sizes;
+mod overlap;
 #[cfg(test)]
 mod stale_resolution_tests;
 mod stats;
@@ -352,6 +354,9 @@ pub struct Querier {
     /// shared by every clone: concurrent queries at one frontier wait on one
     /// acquisition instead of each running their own.
     template_maps: Arc<map_flight::TemplateMapFlights>,
+    /// The replicated WAL's tail (RFC 0065 §6.7), scanned beside the
+    /// Parquet listing, or the check that the store holds none.
+    tail: tail::Tailing,
 }
 
 /// The object-store URL scheme/authority the S3 scan registers its
@@ -374,9 +379,6 @@ struct CollectedRecords {
     /// stats ([`QueryOptions::elide_count_scan`]).
     scan: QueryStats,
     registry_bytes_read: u64,
-    /// Template-map bytes this pass fetched itself acquiring lazily; `0`
-    /// when it reused a compile-time acquisition or joined another query's.
-    map_fetched: u64,
 }
 
 /// How many times [`Querier::execute`] resolves and scans before a read error
@@ -390,9 +392,95 @@ struct ScanAttempt<'a, F> {
     /// The query's one compile-time template-map acquisition, handed to
     /// every attempt so filter and rendering use the same map (RFC 0033).
     acquired: Option<map_flight::MapAcquisition>,
+    /// Whether the predicate resolves `body ==` against a template map.
+    body: bool,
     build_filter: &'a F,
     /// The last attempt returns its error rather than retrying.
     last: bool,
+}
+
+/// `result`, or with `required` the RFC 0065 B17 failure naming what it
+/// could not read.
+fn complete(result: QueryResult, required: bool) -> Result<QueryResult, QueryError> {
+    if required && !result.tail_unavailable.is_empty() {
+        return Err(QueryError::Incomplete {
+            tail_unavailable: result.tail_unavailable,
+            parquet_unavailable: Vec::new(),
+        });
+    }
+    Ok(result)
+}
+
+/// The scan filter for `plan`: as compiled, or with its `body ==` literals
+/// resolved against the registry a scan with a tail supplies (RFC 0065
+/// §6.7).
+fn plan_filter(
+    plan: plan::Plan,
+) -> impl Fn(
+    datafusion::dataframe::DataFrame,
+    Option<&TemplateRegistry>,
+) -> Result<Option<datafusion::dataframe::DataFrame>, QueryError> {
+    move |df, registry| {
+        let plan = registry.map_or_else(|| plan.clone(), |r| plan.with_registry(r));
+        plan::apply(df, plan)
+    }
+}
+
+/// `mined` rendered against `registry` and the tail's `templates`, which
+/// can be newer than the stored map. With templates, only the definitions
+/// the rows use are built, each once, the stored one before the tail's, so
+/// the cost follows the result, not the tenant's or the tail's template
+/// count.
+fn rendered(
+    mined: &[ourios_core::record::MinedRecord],
+    registry: &TemplateRegistry,
+    templates: &[tail::TailTemplate],
+) -> Vec<LogRow> {
+    if templates.is_empty() {
+        return LogRow::from_records(mined, registry);
+    }
+    let tail: std::collections::HashMap<(u64, u32), &str> = templates
+        .iter()
+        .map(|t| ((t.template_id, t.template_version), t.template.as_str()))
+        .collect();
+    let mut used = TemplateRegistry::new();
+    for record in mined {
+        let key = (record.template_id, record.template_version);
+        if let std::collections::hash_map::Entry::Vacant(slot) = used.entry(key) {
+            if let Some(tokens) = registry.get(&key) {
+                slot.insert(tokens.clone());
+            } else if let Some(template) = tail.get(&key) {
+                slot.insert(ourios_miner::tree::parse_template(template));
+            }
+        }
+    }
+    LogRow::from_records(mined, &used)
+}
+
+/// The template map a query compiled against, and whether its predicate
+/// resolves `body ==` through it.
+#[derive(Default)]
+struct CompiledMap {
+    acquired: Option<map_flight::MapAcquisition>,
+    body: bool,
+}
+
+/// What the row-rendering pass renders against: the map acquired already,
+/// if any, and the tail's template definitions (RFC 0065 §6.7), which can
+/// be newer than the map.
+#[derive(Default)]
+struct Rendering {
+    acquired: Option<map_flight::MapAcquisition>,
+    templates: Vec<tail::TailTemplate>,
+}
+
+impl Rendering {
+    fn take(&mut self) -> Self {
+        Self {
+            acquired: self.acquired.take(),
+            templates: std::mem::take(&mut self.templates),
+        }
+    }
 }
 
 /// How one [`ScanAttempt`] ended.
@@ -443,6 +531,7 @@ impl Querier {
             backend: Backend::Local(bucket_root.into()),
             promoted: ourios_parquet::PromotedAttributes::default(),
             template_maps: Arc::default(),
+            tail: tail::Tailing::Off,
         }
     }
 
@@ -458,6 +547,22 @@ impl Querier {
         promoted: ourios_parquet::PromotedAttributes,
     ) -> Self {
         self.promoted = promoted;
+        self
+    }
+
+    /// Read the tenant's replicated tail from `source` beside its Parquet
+    /// files (RFC 0065 §6.7), each row counted once by its ingest position.
+    #[must_use]
+    pub fn with_tail(mut self, source: Arc<dyn tail::TailSource>) -> Self {
+        self.tail = tail::Tailing::Read(source);
+        self
+    }
+
+    /// Read no tail, but run `check` before every query, so one fails
+    /// rather than answer without a tail the store holds (RFC 0065 §3.8).
+    #[must_use]
+    pub fn with_no_tail_check(mut self, check: Arc<dyn tail::NoTailCheck>) -> Self {
+        self.tail = tail::Tailing::Checked(check);
         self
     }
 
@@ -485,6 +590,7 @@ impl Querier {
             backend,
             promoted: ourios_parquet::PromotedAttributes::default(),
             template_maps: Arc::default(),
+            tail: tail::Tailing::Off,
         })
     }
 
@@ -519,8 +625,8 @@ impl Querier {
                 limit: row_limit,
                 options: QueryOptions::default(),
             },
-            None,
-            |df| apply_request_filters(df, &request),
+            CompiledMap::default(),
+            |df, _| apply_request_filters(df, &request),
         )
         .await
     }
@@ -660,6 +766,7 @@ impl Querier {
         // closure. An aggregation query terminates in the grouped-count scan:
         // the map is the whole result, so the row cap and the count-scan
         // elision option have nothing to apply to.
+        let require_complete = options.require_complete;
         let terminal = match plan.aggregate.clone() {
             Some(aggregate) => Terminal::Aggregate(aggregate),
             None => Terminal::Rows {
@@ -667,10 +774,15 @@ impl Querier {
                 options,
             },
         };
-        self.execute(tenant, Some(plan.window), terminal, acquired, move |df| {
-            plan::apply(df, plan.clone())
-        })
-        .await
+        let compiled = CompiledMap {
+            acquired,
+            body: needs_registry,
+        };
+        let window = Some(plan.window);
+        let result = self
+            .execute(tenant, window, terminal, compiled, plan_filter(plan))
+            .await?;
+        complete(result, require_complete)
     }
 
     /// Derive `tenant`'s template registry (RFC 0017 §3.2) — the
@@ -721,6 +833,7 @@ impl Querier {
         tenant: &TenantId,
         now_unix_nano: u64,
     ) -> Result<DriftResult, QueryError> {
+        self.check_no_tail().await?;
         drift::run_drift(self.backend.store_ref(), query, tenant, now_unix_nano).await
     }
 
@@ -741,11 +854,11 @@ impl Querier {
         // elision per its `options`; `Terminal::Aggregate` runs the
         // grouped-count scan and returns the map (RFC 0002 §6.5 amendment).
         terminal: Terminal,
-        // A template map already acquired at query-compile time (the
-        // `resolves_to` alias fold, RFC 0033) — handed to the row-rendering
-        // pass so one acquisition serves both folds. `None` ⇒ rendering
-        // acquires lazily.
-        acquired: Option<map_flight::MapAcquisition>,
+        // The template map acquired at query-compile time (the `resolves_to`
+        // alias fold, RFC 0033), handed to the row-rendering pass so one
+        // acquisition serves both folds; and whether the predicate resolves
+        // `body ==` against it.
+        compiled: CompiledMap,
         build_filter: F,
     ) -> Result<QueryResult, QueryError>
     where
@@ -754,6 +867,7 @@ impl Querier {
         // result rather than planning a scan that matches nothing.
         F: Fn(
             datafusion::dataframe::DataFrame,
+            Option<&TemplateRegistry>,
         ) -> Result<Option<datafusion::dataframe::DataFrame>, QueryError>,
     {
         let enc = percent_encode_tenant(tenant.as_str());
@@ -770,14 +884,15 @@ impl Querier {
         // a bounded number of times (RFC 0009 §3.4, RFC0009.18). A result
         // is only ever returned whole, so no rows have been sent on a retry.
         // The compile-time acquisition's bytes are counted once, here.
-        let mut fetched = acquired.as_ref().map_or(0, |a| a.fetched);
+        let mut fetched = compiled.acquired.as_ref().map_or(0, |a| a.fetched);
         let mut attempt = 1;
         loop {
             let ctx = crate::exec::session();
             let scan = ScanAttempt {
                 scope,
                 terminal: terminal.clone(),
-                acquired: acquired.clone(),
+                acquired: compiled.acquired.clone(),
+                body: compiled.body,
                 build_filter: &build_filter,
                 last: attempt == SCAN_ATTEMPTS,
             };
@@ -803,14 +918,36 @@ impl Querier {
     where
         F: Fn(
             datafusion::dataframe::DataFrame,
+            Option<&TemplateRegistry>,
         ) -> Result<Option<datafusion::dataframe::DataFrame>, QueryError>,
     {
         let (scope, last) = (scan.scope, scan.last);
+        // RFC 0065 §6.7's order: the tail's cuts, then the listing, then the
+        // tail at or above those cuts. A tail that cannot be read leaves the
+        // listing's results, naming every group whose tail went unread (B17).
+        // Cuts that cannot be read leave those groups unknown, so they fail.
+        let cuts = match self.tail_cuts(scope.tenant).await {
+            Ok(cuts) => cuts,
+            Err(failure) => return Attempt::Done(Err(failure.into())),
+        };
+        let mut unread = Vec::new();
         let urls = match file_set::resolve_data_urls(&self.backend, ctx, scope).await {
             Ok(urls) => urls,
             Err(e) => return Attempt::Done(Err(e)),
         };
-        match self.scan_resolved(ctx, urls.clone(), scan).await {
+        let listed = urls.clone();
+        let (urls, tail) = match self.read_tail(ctx, scope, cuts.as_ref(), urls).await {
+            Ok(read) => read,
+            Err(tail::Failure::TooOld { .. }) if !last => return Attempt::Stale,
+            Err(tail::Failure::TooOld { .. } | tail::Failure::Unavailable { .. }) => {
+                unread = tail::groups(cuts.as_ref());
+                // An empty read, not none: the map is still acquired after
+                // the listing, so a file published since compiling matches.
+                (listed, Some(tail::TailRead::default()))
+            }
+            Err(tail::Failure::Query(e)) => return Attempt::Done(Err(e)),
+        };
+        match self.scan_resolved(ctx, urls.clone(), tail, scan).await {
             Err(e @ QueryError::Storage { .. }) if !last => {
                 match self.file_set_moved(ctx, scope, &urls).await {
                     Ok(true) => Attempt::Stale,
@@ -818,7 +955,10 @@ impl Querier {
                     Err(recheck) => Attempt::Done(Err(recheck)),
                 }
             }
-            outcome => Attempt::Done(outcome),
+            outcome => Attempt::Done(outcome.map(|mut result| {
+                result.tail_unavailable = unread;
+                result
+            })),
         }
     }
 
@@ -845,35 +985,42 @@ impl Querier {
         &self,
         ctx: &SessionContext,
         urls: Vec<ListingTableUrl>,
+        tail: Option<tail::TailRead>,
         scan: ScanAttempt<'_, F>,
     ) -> Result<QueryResult, QueryError>
     where
         F: Fn(
             datafusion::dataframe::DataFrame,
+            Option<&TemplateRegistry>,
         ) -> Result<Option<datafusion::dataframe::DataFrame>, QueryError>,
     {
         let ScanAttempt {
             scope,
             terminal,
             acquired,
+            body,
             build_filter,
             ..
         } = scan;
         let tenant = scope.tenant;
-        if urls.is_empty() {
+        let tail_rows = match &tail {
+            Some(read) => tail::batches(read, &self.promoted)?,
+            None => Vec::new(),
+        };
+        if urls.is_empty() && tail_rows.is_empty() {
             return Ok(empty_result(terminal.aggregate()));
         }
+        let (rendering, registry) = self
+            .after_tail_read(ctx, tenant, tail.as_ref(), (acquired, body))
+            .await?;
         let files_opened = urls.len() as u64;
-
-        // Union schema + promoted no-coercion adapter — the rationale
-        // lives on `SchemaMode::Union` (epic #745 wave 2).
-        let base = register_logs_table(ctx, urls, &self.promoted, tenant).await?;
-        let mut result = match build_filter(base)? {
+        let inputs = self.scan_inputs(ctx, urls, tail_rows, tenant).await?;
+        let mut result = match inputs.filtered(|df| build_filter(df, registry.as_ref()))? {
             // A provably-empty filter (absent OPTIONAL column) ⇒ no scan. The
             // files were still opened: schema inference read every footer.
             None => empty_result(terminal.aggregate()),
             Some(df) => {
-                self.run_terminal(ctx, df, tenant, terminal, acquired)
+                self.run_terminal(ctx, df, tenant, terminal, rendering)
                     .await?
             }
         };
@@ -889,7 +1036,7 @@ impl Querier {
         df: datafusion::dataframe::DataFrame,
         tenant: &TenantId,
         terminal: Terminal,
-        mut acquired: Option<map_flight::MapAcquisition>,
+        mut rendering: Rendering,
     ) -> Result<QueryResult, QueryError> {
         // An aggregation query terminates in its own grouped-count scan
         // (RFC 0002 §6.5 amendment): the map is the result, so the
@@ -919,7 +1066,7 @@ impl Querier {
             && query_options.elide_count_scan
         {
             let collected = self
-                .collect_records(df.clone(), n, tenant, ctx.task_ctx(), acquired.take())
+                .collect_records(df.clone(), n, tenant, ctx.task_ctx(), rendering.take())
                 .await?;
             if collected.records.len() < n {
                 let mut records = collected.records;
@@ -933,10 +1080,9 @@ impl Querier {
                         ..collected.scan
                     },
                     records,
-                    aggregate: None,
                     materialize_bytes_read: collected.scan.bytes_read,
                     registry_bytes_read: collected.registry_bytes_read,
-                    bytes_fetched: collected.map_fetched,
+                    ..QueryResult::default()
                 });
             }
             early = Some(collected);
@@ -955,7 +1101,7 @@ impl Querier {
         let collected = match (early, row_limit) {
             (Some(collected), _) => collected,
             (None, Some(n)) => {
-                self.collect_records(df, n, tenant, ctx.task_ctx(), acquired.take())
+                self.collect_records(df, n, tenant, ctx.task_ctx(), rendering.take())
                     .await?
             }
             (None, None) => CollectedRecords::default(),
@@ -971,10 +1117,9 @@ impl Querier {
                 ..stats
             },
             records,
-            aggregate: None,
             materialize_bytes_read: collected.scan.bytes_read,
             registry_bytes_read: collected.registry_bytes_read,
-            bytes_fetched: collected.map_fetched,
+            ..QueryResult::default()
         })
     }
 
@@ -1008,6 +1153,7 @@ impl Querier {
             materialize_bytes_read: 0,
             registry_bytes_read: 0,
             bytes_fetched: 0,
+            tail_unavailable: Vec::new(),
         })
     }
 
@@ -1026,8 +1172,12 @@ impl Querier {
         limit: usize,
         tenant: &TenantId,
         task_ctx: Arc<datafusion::execution::TaskContext>,
-        acquired: Option<map_flight::MapAcquisition>,
+        rendering: Rendering,
     ) -> Result<CollectedRecords, QueryError> {
+        let Rendering {
+            acquired,
+            templates,
+        } = rendering;
         // Filter pushdown ("late materialization", off by default in
         // DataFusion 54): the scan evaluates the predicate during Parquet
         // decode and — via the writer's offset index — fetches only the
@@ -1064,6 +1214,7 @@ impl Querier {
         // stay out of `QueryStats` so the B1 pruned fraction keeps its
         // count-scan-only meaning — except under count-scan elision, where
         // they *are* the count-scan counts (see `QueryOptions`).
+        let counter = crate::fetch_count::counter_of(&task_ctx);
         let (batches, scan) = execute_plan(limited, task_ctx).await?;
         // The single RFC 0005 decode path (RFC 0021 §3.1 / RFC0021.4):
         // `ShapeValidation::Skip` because `render_log_body` handles every
@@ -1096,24 +1247,10 @@ impl Querier {
                 });
             }
         }
-        // The single per-query template-map acquisition, measured
-        // (RFC 0031 §3.6 / RFC 0033): reuse the compile-time alias fold's
-        // map when the query already acquired one, else resolve through
-        // the per-tenant single-flight (`map_flight`).
-        // A reused compile-time acquisition was already counted by `execute`.
-        let (acquired, map_fetched) = if let Some(acquired) = acquired {
-            (acquired, 0)
-        } else {
-            let acquired = self
-                .template_maps
-                .acquire_fetched(&self.backend, tenant, template_map::AcquireTrigger::Query)
-                .await?;
-            let fetched = acquired.fetched;
-            (acquired, fetched)
-        };
+        let acquired = self.rendering_map(tenant, acquired, counter).await?;
         // The batch constructor memoises per-(id, version) work — one lookup
         // + one formatted string per distinct template, not per row.
-        let mut records = LogRow::from_records(mined, acquired.map.registry());
+        let mut records = rendered(mined, acquired.map.registry(), &templates);
         let undecodable_cells = decoded.settle(&mut records);
         Ok(CollectedRecords {
             records,
@@ -1122,8 +1259,32 @@ impl Querier {
                 ..scan
             },
             registry_bytes_read: acquired.bytes,
-            map_fetched,
         })
+    }
+
+    /// The single per-query template-map acquisition, measured (RFC 0031
+    /// §3.6 / RFC 0033): the compile-time alias fold's map when the query
+    /// already acquired one, else one resolved through the per-tenant
+    /// single-flight (`map_flight`). A reused acquisition was already counted
+    /// by `execute`; a new one counts toward the session's `counter` at once,
+    /// so a count scan's stale-file retry after it still reports its bytes.
+    async fn rendering_map(
+        &self,
+        tenant: &TenantId,
+        acquired: Option<map_flight::MapAcquisition>,
+        counter: Option<Arc<fetch_count::FetchCounter>>,
+    ) -> Result<map_flight::MapAcquisition, QueryError> {
+        if let Some(acquired) = acquired {
+            return Ok(acquired);
+        }
+        let acquired = self
+            .template_maps
+            .acquire_fetched(&self.backend, tenant, template_map::AcquireTrigger::Query)
+            .await?;
+        if let Some(counter) = counter {
+            counter.add(acquired.fetched);
+        }
+        Ok(acquired)
     }
 
     /// Run blocking storage work — an audit derivation (`derive_alias_map` /
@@ -1403,6 +1564,7 @@ mod tests {
                 backend: Backend::Remote(store),
                 promoted: ourios_parquet::PromotedAttributes::default(),
                 template_maps: Arc::default(),
+                tail: tail::Tailing::Off,
             };
             (querier, counter.expect("wrapped"))
         }

@@ -1,9 +1,11 @@
-//! `receiver.wal` — the receiver's WAL backend (RFC 0065 §3.8).
+//! `receiver.wal` — the receiver's WAL backend — and `querier.tail`, how a
+//! querier reaches its tail replicas (RFC 0065 §3.8).
 //!
-//! [`build_wal_backend`] is the one validation path for both front-ends:
-//! the env path passes bare `OURIOS_RECEIVER_WAL_*` values and no TLS
-//! block (TLS is config-file only, RFC 0030 §3.1), the file path passes
-//! `receiver.wal.*`. Every error names the offending key.
+//! [`build_wal_backend`] and [`build_querier_tail`] are the one validation
+//! path for both front-ends: the env path passes bare `OURIOS_RECEIVER_WAL_*`
+//! or `OURIOS_QUERIER_TAIL_*` values and no TLS block (TLS is config-file
+//! only, RFC 0030 §3.1), the file path passes the YAML leaves. Every error
+//! names the offending key.
 
 use std::net::{Ipv6Addr, SocketAddr};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -29,6 +31,7 @@ pub const DEFAULT_GROUPS: NonZeroU32 = match NonZeroU32::new(16) {
 pub const DEFAULT_TAIL_REPLICAS: NonZeroUsize = NonZeroUsize::MIN;
 
 const TLS_KEY: &str = "receiver.wal.replicated.tls";
+const QUERIER_TLS_KEY: &str = "querier.tail.tls";
 
 /// The resolved WAL backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +60,17 @@ pub struct ReplicatedWal {
     pub tls: TlsSettings,
     /// The Raft timings every group on the node runs on.
     pub raft_timings: RaftTimings,
+}
+
+/// Resolved `querier.tail.*`: the tail pool a querier asks for a group's
+/// tail and its client certificate. The voting layout comes from the
+/// store, not from here (RFC 0065 §3.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuerierTail {
+    pub tail_peers: Vec<Peer>,
+    /// Client mTLS; always carries the CA the tail replicas are verified
+    /// against.
+    pub tls: TlsSettings,
 }
 
 /// What this node is in the cluster layout (RFC 0065 §3.8).
@@ -213,39 +227,72 @@ pub fn build_wal_backend(inputs: WalInputs<'_>) -> Result<WalBackend, String> {
     }
 }
 
-/// One `receiver.wal.replicated` leaf: its YAML key and the suffix of its
-/// `OURIOS_RECEIVER_WAL_*` variable, which every error names together.
+/// The section a [`Leaf`] belongs to: its YAML key, the prefix of its
+/// bare env variables, and when its required leaves are required.
+struct Scope {
+    key: &'static str,
+    env: &'static str,
+    required_when: &'static str,
+}
+
+const RECEIVER: Scope = Scope {
+    key: "receiver.wal.replicated",
+    env: "OURIOS_RECEIVER_WAL_",
+    required_when: "receiver.wal.backend is \"replicated\"",
+};
+
+const QUERIER: Scope = Scope {
+    key: "querier.tail",
+    env: "OURIOS_QUERIER_TAIL_",
+    required_when: "querier.tail.tls is set",
+};
+
+/// One leaf of a [`Scope`]: its YAML key and the suffix of its env
+/// variable, which every error names together.
 #[derive(Clone, Copy)]
 struct Leaf {
+    scope: &'static Scope,
     field: &'static str,
     env: &'static str,
 }
 
 const PEERS: Leaf = Leaf {
+    scope: &RECEIVER,
     field: "peers",
     env: "PEERS",
 };
 const TAIL_PEERS: Leaf = Leaf {
+    scope: &RECEIVER,
     field: "tail_peers",
     env: "TAIL_PEERS",
 };
+const QUERIER_TAIL_PEERS: Leaf = Leaf {
+    scope: &QUERIER,
+    field: "tail_peers",
+    env: "PEERS",
+};
 const NODE_ID: Leaf = Leaf {
+    scope: &RECEIVER,
     field: "node_id",
     env: "NODE_ID",
 };
 const TAIL_CLIENTS: Leaf = Leaf {
+    scope: &RECEIVER,
     field: "tail_clients",
     env: "TAIL_CLIENTS",
 };
 const HEARTBEAT_INTERVAL: Leaf = Leaf {
+    scope: &RECEIVER,
     field: "heartbeat_interval_ms",
     env: "HEARTBEAT_INTERVAL_MS",
 };
 const ELECTION_TIMEOUT_MIN: Leaf = Leaf {
+    scope: &RECEIVER,
     field: "election_timeout_min_ms",
     env: "ELECTION_TIMEOUT_MIN_MS",
 };
 const ELECTION_TIMEOUT_MAX: Leaf = Leaf {
+    scope: &RECEIVER,
     field: "election_timeout_max_ms",
     env: "ELECTION_TIMEOUT_MAX_MS",
 };
@@ -265,14 +312,20 @@ impl Leaf {
 
     fn error(self, detail: impl std::fmt::Display) -> String {
         format!(
-            "receiver.wal.replicated.{} (OURIOS_RECEIVER_WAL_{}) {detail}",
-            self.field, self.env
+            "{}.{} ({}{}) {detail}",
+            self.scope.key, self.field, self.scope.env, self.env
         )
     }
 
+    fn missing(self) -> String {
+        self.error(format_args!(
+            "is required when {}",
+            self.scope.required_when
+        ))
+    }
+
     fn required(self, raw: Option<&str>) -> Result<&str, String> {
-        present(raw)
-            .ok_or_else(|| self.error("is required when receiver.wal.backend is \"replicated\""))
+        present(raw).ok_or_else(|| self.missing())
     }
 
     /// Split a comma-separated list, rejecting an empty entry (a stray
@@ -477,6 +530,39 @@ fn parse_tail_replicas(raw: Option<&str>, tail_peers: usize) -> Result<NonZeroUs
             "receiver.wal.replicated.tail_replicas (OURIOS_RECEIVER_WAL_TAIL_REPLICAS) must be \
              an integer in 1..={tail_peers} (the tail_peers count), got {raw:?}"
         )),
+    }
+}
+
+/// Resolve `querier.tail` (RFC 0065 §3.8): `None` when neither leaf is set,
+/// so the querier reads no tail.
+///
+/// # Errors
+///
+/// One leaf without the other, a malformed or repeated `tail_peers` entry,
+/// an invalid `tls` block, or one without the CA that verifies the tail
+/// replicas. Each names the field.
+pub fn build_querier_tail(
+    tail_peers: Option<&str>,
+    tls: Option<&TlsSection>,
+) -> Result<Option<QuerierTail>, String> {
+    let tls = match tls {
+        Some(section) => tls_settings(QUERIER_TLS_KEY, section)?,
+        None => None,
+    };
+    match (present(tail_peers), tls) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(QUERIER_TAIL_PEERS.missing()),
+        (Some(_), None) => Err(format!(
+            "{QUERIER_TLS_KEY} is required when querier.tail.tail_peers is set (the \
+             querier's client certificate; config file only, RFC 0030 §3.1)"
+        )),
+        (Some(_), Some(tls)) if tls.client_ca_file.is_none() => Err(format!(
+            "{QUERIER_TLS_KEY}.client_ca_file is required: it verifies the tail replicas"
+        )),
+        (Some(raw), Some(tls)) => Ok(Some(QuerierTail {
+            tail_peers: QUERIER_TAIL_PEERS.peers(Some(raw))?,
+            tls,
+        })),
     }
 }
 
@@ -1002,5 +1088,89 @@ mod tests {
             Ok(WalBackend::Local)
         );
         assert_eq!(from_env(None, &edits), Ok(WalBackend::Local));
+    }
+
+    const TAIL_POOL: &str = "tail-0=tail-0.wal:4320,tail-1=tail-1.wal:4320";
+
+    const CLIENT_MTLS: &str = "      cert_file: /tls/querier.crt\n      key_file: /tls/querier.key\n      \
+                               client_ca_file: /tls/ca.crt\n";
+
+    /// The file front-end: an enabled querier with `querier.tail` holding
+    /// `tail_peers` and `tls` as given (`None` omits each).
+    fn querier_tail(
+        tail_peers: Option<&str>,
+        tls: Option<&str>,
+    ) -> Result<Option<QuerierTail>, String> {
+        let mut yaml = String::from(
+            "storage:\n  local:\n    bucket_root: /data\nquerier:\n  enabled: true\n  tail:\n",
+        );
+        if let Some(peers) = tail_peers {
+            writeln!(yaml, "    tail_peers: \"{peers}\"").expect("write to a String");
+        }
+        if let Some(tls) = tls {
+            yaml.push_str("    tls:\n");
+            yaml.push_str(tls);
+        }
+        let file = parse(&yaml, &|_| None).expect("well-formed file");
+        server_config_from_file(&file).map(|config| config.querier.expect("enabled").tail)
+    }
+
+    /// RFC 0065 §3.8: `querier.tail` resolves to its tail pool and the
+    /// querier's client certificate; without it the querier reads no tail.
+    #[test]
+    fn querier_tail_resolves_its_pool_and_client_certificate() {
+        assert_eq!(
+            querier_tail(Some(TAIL_POOL), Some(CLIENT_MTLS)),
+            Ok(Some(QuerierTail {
+                tail_peers: vec![peer("tail-0"), peer("tail-1")],
+                tls: TlsSettings {
+                    cert_file: "/tls/querier.crt".into(),
+                    key_file: "/tls/querier.key".into(),
+                    client_ca_file: Some("/tls/ca.crt".into()),
+                    min_version: ourios_serving::tls::TlsMinVersion::V1_2,
+                    reload_interval: None,
+                },
+            }))
+        );
+        assert_eq!(querier_tail(None, None), Ok(None), "no querier.tail");
+    }
+
+    /// Each half of `querier.tail` without the other, a client
+    /// certificate without the CA that verifies the tail replicas, and a
+    /// malformed pool are refused, naming the field.
+    #[test]
+    fn querier_tail_rejects_a_partial_section() {
+        let no_ca = "      cert_file: /tls/querier.crt\n      key_file: /tls/querier.key\n";
+        let cases = [
+            (
+                None,
+                Some(CLIENT_MTLS),
+                "querier.tail.tail_peers (OURIOS_QUERIER_TAIL_PEERS)",
+            ),
+            (Some(TAIL_POOL), None, "querier.tail.tls is required"),
+            (
+                Some(TAIL_POOL),
+                Some(no_ca),
+                "querier.tail.tls.client_ca_file",
+            ),
+            (
+                Some("tail-0"),
+                Some(CLIENT_MTLS),
+                "entries must be id=host:port",
+            ),
+        ];
+        for (peers, tls, named) in cases {
+            let error = querier_tail(peers, tls).expect_err("refused");
+            assert!(error.contains(named), "{named}: {error}");
+        }
+    }
+
+    /// The env front-end has no TLS (RFC 0030 §3.1), so a bare
+    /// `OURIOS_QUERIER_TAIL_PEERS` is refused, naming the missing block.
+    #[test]
+    fn querier_tail_from_env_requires_the_config_file_tls() {
+        let error = build_querier_tail(Some(TAIL_POOL), None).expect_err("refused");
+        assert!(error.contains("querier.tail.tls is required"), "{error}");
+        assert_eq!(build_querier_tail(None, None), Ok(None));
     }
 }

@@ -433,6 +433,21 @@ pub(crate) fn compile(
     })
 }
 
+impl Plan {
+    /// This plan with its `body ==`/`!=` literals resolved against
+    /// `registry`: the one a scan with a tail compiles against, acquired
+    /// after the tail's read point and holding the tail's templates too
+    /// (RFC 0065 §6.7).
+    pub(crate) fn with_registry(&self, registry: &TemplateRegistry) -> Self {
+        let mut body_equalities = BTreeMap::new();
+        collect_body_equalities(&self.predicate, registry, &mut body_equalities);
+        Self {
+            body_equalities,
+            ..self.clone()
+        }
+    }
+}
+
 /// Whether the predicate contains any `resolves_to(n)` call. The caller uses
 /// this to skip the RFC 0005 §3.7.1 alias-map derivation (an audit-tree scan)
 /// for the queries that would never consult the map.

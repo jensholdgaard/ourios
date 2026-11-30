@@ -43,6 +43,11 @@ pub(crate) fn counter(ctx: &SessionContext) -> Option<Arc<FetchCounter>> {
     ctx.state().config().get_extension::<FetchCounter>()
 }
 
+/// The counter of the session `task` runs in.
+pub(crate) fn counter_of(task: &datafusion::execution::TaskContext) -> Option<Arc<FetchCounter>> {
+    task.session_config().get_extension::<FetchCounter>()
+}
+
 /// The bytes `ctx`'s stores have fetched so far; `0` for a session built
 /// without a counter.
 pub(crate) fn fetched(ctx: &SessionContext) -> u64 {

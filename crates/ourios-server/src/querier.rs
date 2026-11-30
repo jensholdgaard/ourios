@@ -19,6 +19,7 @@
 //! bind a listener, serve it with `ourios_serving::serve::serve_http`,
 //! and expose the bound address + a `shutdown()` future over a `watch` channel.
 
+use crate::tail_source::NoReplicatedLayout;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -105,6 +106,48 @@ pub struct QuerierConfig {
     /// The idle time between background template-map refresh passes
     /// (RFC 0060); `None` runs no refresh task.
     pub template_map_refresh: Option<Duration>,
+    /// The replicated WAL's tail pool and the querier's client
+    /// certificate (`querier.tail`, RFC 0065 §3.8); `None` reads no tail.
+    pub tail: Option<crate::config::wal::QuerierTail>,
+}
+
+/// The query engine `config` describes: its store, promoted attributes and,
+/// with `querier.tail`, the replicated WAL's tail. Without it, a store
+/// holding a replicated WAL refuses the start, and every query checks again
+/// that none has appeared (RFC 0065 §3.8).
+async fn querier_from(config: &QuerierConfig) -> Result<Querier, String> {
+    // Pre-create the local store root (the read paths already treat a missing
+    // dir as empty, so this is not about query correctness): it surfaces a
+    // permission/creation problem at startup rather than later, and matches the
+    // receiver role's bootstrap. An S3 backend needs no such step.
+    if let StoreConfig::Local(root) = &config.store {
+        std::fs::create_dir_all(root)
+            .map_err(|e| format!("create store root {}: {e}", root.display()))?;
+    }
+    let querier = Querier::from_store_config(&config.store)
+        .map_err(|e| format!("build querier store: {e}"))?
+        .with_promoted_attributes(config.promoted.clone());
+    if let Some(tail) = &config.tail {
+        return Ok(querier.with_tail(Arc::new(replicated_tail(&config.store, tail)?)));
+    }
+    let check = NoReplicatedLayout::new(querier_store(&config.store, "querier")?);
+    check.at_start().await?;
+    Ok(querier.with_no_tail_check(Arc::new(check)))
+}
+
+fn querier_store(store: &StoreConfig, section: &str) -> Result<ourios_parquet::Store, String> {
+    Ok(store
+        .open()
+        .map_err(|e| format!("{section}: open store: {e}"))?
+        .with_caller(ourios_parquet::Caller::Querier))
+}
+
+/// The tail reader `tail` configures, over `store`'s replicated layout.
+fn replicated_tail(
+    store: &StoreConfig,
+    tail: &crate::config::wal::QuerierTail,
+) -> Result<crate::tail_source::ReplicatedTail, String> {
+    crate::tail_source::ReplicatedTail::new(querier_store(store, "querier.tail")?, tail)
 }
 
 /// A running querier role: the resolved bound address plus the handle to shut
@@ -449,17 +492,7 @@ fn router_from_querier(
 ///
 /// A `String` describing a store-root creation, bind, or `local_addr` failure.
 pub async fn serve(config: QuerierConfig) -> Result<QuerierHandle, String> {
-    // Pre-create the local store root (the read paths already treat a missing
-    // dir as empty, so this is not about query correctness): it surfaces a
-    // permission/creation problem at startup rather than later, and matches the
-    // receiver role's bootstrap. An S3 backend needs no such step.
-    if let StoreConfig::Local(root) = &config.store {
-        std::fs::create_dir_all(root)
-            .map_err(|e| format!("create store root {}: {e}", root.display()))?;
-    }
-    let querier = Querier::from_store_config(&config.store)
-        .map_err(|e| format!("build querier store: {e}"))?
-        .with_promoted_attributes(config.promoted.clone());
+    let querier = querier_from(&config).await?;
 
     let listener = TcpListener::bind(config.http_addr)
         .await
@@ -695,6 +728,8 @@ pub(crate) fn query_error_type(error: &ourios_querier::QueryError) -> &'static s
         QueryError::InvalidQuery { .. } => "invalid_query",
         QueryError::Storage { .. } => "storage",
         QueryError::Forbidden { .. } => "permission_denied",
+        // RFC 0065 B17: part of the input unread, completeness required.
+        QueryError::Incomplete { .. } => "incomplete",
         // OpenTelemetry's fallback for an unclassified error class.
         _ => "_OTHER",
     }
@@ -1190,9 +1225,13 @@ async fn run_logs_query(
     if !is_aggregation {
         apply_limit(&mut query.stages, DEFAULT_LIMIT, MAX_LIMIT);
     }
-    let options = visibility.map_or_else(QueryOptions::default, |v| {
-        QueryOptions::default().with_visibility(v)
-    });
+    // Until the response names an unread tail (RFC 0065 T4b), a query
+    // fails rather than answer without it.
+    let options = visibility
+        .map_or_else(QueryOptions::default, |v| {
+            QueryOptions::default().with_visibility(v)
+        })
+        .with_require_complete();
     let result = state
         .querier
         .run_query_with(
@@ -1782,5 +1821,18 @@ mod tests {
         assert_eq!(label(Reconstruction::RetainedLossy), "retained_lossy");
         assert_eq!(label(Reconstruction::RetainedVerbatim), "retained_verbatim");
         assert_eq!(label(Reconstruction::Faithful), "faithful");
+    }
+
+    /// RFC 0065 B17: a query that could not read all its input and was
+    /// required complete carries `error.type` `incomplete` on the query
+    /// metrics and the exception log, not the unclassified `_OTHER`.
+    #[test]
+    fn an_incomplete_query_is_classified_incomplete() {
+        let incomplete = ourios_querier::QueryError::Incomplete {
+            tail_unavailable: vec![3],
+            parquet_unavailable: Vec::new(),
+        };
+
+        assert_eq!(super::query_error_type(&incomplete), "incomplete");
     }
 }

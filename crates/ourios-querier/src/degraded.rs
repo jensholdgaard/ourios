@@ -6,10 +6,13 @@
 use std::collections::HashSet;
 
 use datafusion::arrow::array::{Array, AsArray};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::datatypes::Int64Type;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::ScalarValue;
 use datafusion::dataframe::DataFrame;
 use datafusion::functions::core::expr_fn::{file_row_index, input_file_name};
+use datafusion::logical_expr::{cast, lit};
 use ourios_core::record::{BodyKind, MinedRecord};
 use ourios_miner::reconstruct::Reconstruction;
 use ourios_parquet::{ShapeValidation, batch_to_degraded_records, columns};
@@ -26,10 +29,27 @@ const FILE_PATH: &str = "file.path";
 
 /// `df` with each row's source file and its row index within it, so a
 /// degraded cell can be located. Both are resolved per file by the scan, and
-/// read only for a row that degrades.
+/// read only for a row that degrades. A frame already located is returned
+/// as it is.
 pub(crate) fn located(df: DataFrame) -> Result<DataFrame, QueryError> {
+    if df.schema().field_with_unqualified_name(FILE).is_ok() {
+        return Ok(df);
+    }
     df.with_column(FILE, input_file_name())
         .and_then(|df| df.with_column(FILE_ROW, file_row_index()))
+        .map_err(storage_err)
+}
+
+/// `df`, rows from no file (the replicated tail), with no location: a
+/// degraded cell there is reported without a file and row.
+pub(crate) fn unlocated(df: DataFrame) -> Result<DataFrame, QueryError> {
+    df.with_column(FILE, cast(lit(ScalarValue::Utf8(None)), DataType::Utf8))
+        .and_then(|df| {
+            df.with_column(
+                FILE_ROW,
+                cast(lit(ScalarValue::Int64(None)), DataType::Int64),
+            )
+        })
         .map_err(storage_err)
 }
 

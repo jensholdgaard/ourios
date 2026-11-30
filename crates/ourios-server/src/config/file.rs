@@ -548,6 +548,20 @@ pub struct QuerierSection {
     pub mcp: McpSection,
     /// The cached template map (`querier.template_map.*`, RFC 0060).
     pub template_map: TemplateMapSection,
+    /// The replicated WAL's tail replicas (`querier.tail.*`, RFC 0065 §3.8).
+    pub tail: QuerierTailSection,
+}
+
+/// `querier.tail.*`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[cfg_attr(test, derive(serde::Serialize))]
+pub struct QuerierTailSection {
+    /// The tail pool, `id=host:port,…`.
+    #[serde(deserialize_with = "scalar_opt")]
+    pub tail_peers: Option<String>,
+    /// The querier's client certificate and the CA of the tail replicas.
+    pub tls: TlsSection,
 }
 
 /// `querier.template_map.*`.

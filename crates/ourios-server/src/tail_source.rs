@@ -60,7 +60,11 @@ impl std::fmt::Debug for ReplicatedTail {
 impl TailSource for ReplicatedTail {
     fn cuts<'a>(&'a self, tenant: &'a TenantId) -> TailFuture<'a, Cuts> {
         Box::pin(async move {
-            let cuts = self.0.cuts(tenant.as_str()).await.map_err(failure)?;
+            let cuts = self
+                .0
+                .cuts(tenant.as_str())
+                .await
+                .map_err(|f| failure(&f))?;
             Ok(Cuts(
                 cuts.into_iter()
                     .map(|cut| GroupCut {
@@ -91,7 +95,7 @@ impl TailSource for ReplicatedTail {
                 .0
                 .read(tenant.as_str(), &cuts, window)
                 .await
-                .map_err(failure)?;
+                .map_err(|f| failure(&f))?;
             Ok(TailRead {
                 published: tail.published,
                 pages: tail.pages,
@@ -109,19 +113,15 @@ impl TailSource for ReplicatedTail {
     }
 }
 
-/// The querier's error for a tail failure. The reason is logged here: the
-/// query error carries only the group, so that no peer address or store
-/// detail reaches a client (H6).
-fn failure(failure: TailFailure) -> TailError {
+/// The querier's error for a tail failure. It carries only the group, so
+/// no peer address or store detail reaches a client (H6).
+fn failure(failure: &TailFailure) -> TailError {
     match failure {
-        TailFailure::TooOld { group } => TailError::TooOld { group },
-        TailFailure::Unavailable { group, reason } => {
-            tracing::warn!(group, reason, "the replicated tail cannot be read");
-            match group {
-                Some(group) => TailError::Unavailable { group },
-                None => TailError::LayoutUnavailable,
-            }
-        }
+        &TailFailure::TooOld { group } => TailError::TooOld { group },
+        &TailFailure::Unavailable {
+            group: Some(group), ..
+        } => TailError::Unavailable { group },
+        TailFailure::Unavailable { group: None, .. } => TailError::LayoutUnavailable,
     }
 }
 
@@ -158,7 +158,7 @@ mod tests {
             ),
         ];
         for (from, to) in cases {
-            assert_eq!(failure(from), to);
+            assert_eq!(failure(&from), to);
         }
     }
 }

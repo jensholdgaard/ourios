@@ -220,9 +220,11 @@ async fn query_logs_names_an_unread_tail() {
     assert_ne!(result["isError"], true, "{result}");
     let text = result["content"][0]["text"].as_str().expect("text");
     let body: serde_json::Value = serde_json::from_str(text).expect("json");
+    let named = serde_json::json!([{ "group": GROUP }]);
+    assert_eq!(body["tail_unavailable"], named, "the text block");
     assert_eq!(
-        body["tail_unavailable"],
-        serde_json::json!([{ "group": GROUP }])
+        result["structuredContent"]["tail_unavailable"], named,
+        "the structured result (RFC 0065 §6.7)"
     );
 }
 

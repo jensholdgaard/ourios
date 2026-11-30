@@ -728,6 +728,8 @@ pub(crate) fn query_error_type(error: &ourios_querier::QueryError) -> &'static s
         QueryError::InvalidQuery { .. } => "invalid_query",
         QueryError::Storage { .. } => "storage",
         QueryError::Forbidden { .. } => "permission_denied",
+        // RFC 0065 B17: part of the input unread, completeness required.
+        QueryError::Incomplete { .. } => "incomplete",
         // OpenTelemetry's fallback for an unclassified error class.
         _ => "_OTHER",
     }
@@ -1819,5 +1821,18 @@ mod tests {
         assert_eq!(label(Reconstruction::RetainedLossy), "retained_lossy");
         assert_eq!(label(Reconstruction::RetainedVerbatim), "retained_verbatim");
         assert_eq!(label(Reconstruction::Faithful), "faithful");
+    }
+
+    /// RFC 0065 B17: a query that could not read all its input and was
+    /// required complete carries `error.type` `incomplete` on the query
+    /// metrics and the exception log, not the unclassified `_OTHER`.
+    #[test]
+    fn an_incomplete_query_is_classified_incomplete() {
+        let incomplete = ourios_querier::QueryError::Incomplete {
+            tail_unavailable: vec![3],
+            parquet_unavailable: Vec::new(),
+        };
+
+        assert_eq!(super::query_error_type(&incomplete), "incomplete");
     }
 }

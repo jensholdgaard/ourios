@@ -353,3 +353,62 @@ async fn a_group_no_peer_serves_is_unavailable() {
         "{read:?}"
     );
 }
+
+/// RFC 0065 §3.8: a store read that fails, as a denied one does, is an
+/// error, never an absence, for the layout, the formation and the
+/// checkpoint alike, so no tail is silently left out.
+#[tokio::test]
+async fn a_failed_store_read_is_unavailable_not_absent() {
+    use crate::replicated::write::tests::outage;
+
+    let (store, down) = outage::over(Store::in_memory());
+    layout(&store);
+    let unavailable = |group| move |read: &Result<Vec<GroupCut>, TailFailure>| matches!(read, Err(TailFailure::Unavailable { group: g, .. }) if *g == group);
+
+    down.begin();
+    let read = reader(store.clone(), &[]).cuts("acme").await;
+    assert!(unavailable(None)(&read), "layout: {read:?}");
+    down.end();
+
+    let formation_reader = reader(store.clone(), &[]);
+    assert_eq!(
+        formation_reader.cuts("acme").await,
+        Ok(Vec::new()),
+        "not formed"
+    );
+    form(&store);
+    down.begin();
+    let read = formation_reader.cuts("acme").await;
+    assert!(unavailable(Some(0))(&read), "formation: {read:?}");
+    down.end();
+
+    checkpoint(&store);
+    let checkpoint_reader = reader(store.clone(), &[]);
+    assert_eq!(
+        checkpoint_reader.cuts("acme").await,
+        Ok(vec![GroupCut { group: 0, cut: 10 }])
+    );
+    down.begin();
+    let read = checkpoint_reader.cuts("acme").await;
+    assert!(unavailable(Some(0))(&read), "checkpoint: {read:?}");
+}
+
+/// A peer that cannot answer is asked last too, so the hosts that can
+/// share the reads evenly rather than the one after it taking them.
+#[tokio::test]
+async fn a_peer_that_cannot_answer_does_not_skew_the_hosts() {
+    let (first, first_seen, _f) = peer(Answer::Hosts);
+    let (second, second_seen, _s) = peer(Answer::Hosts);
+    let reader = reader(
+        store(),
+        &[("t1", "127.0.0.1:1"), ("t2", &first), ("t3", &second)],
+    );
+    let cuts = reader.cuts("acme").await.expect("cuts");
+
+    for _ in 0..12 {
+        reader.read("acme", &cuts, None).await.expect("read");
+    }
+
+    let (first, second) = (first_seen.asked(), second_seen.asked());
+    assert!(first.abs_diff(second) <= 1, "{first} and {second} reads");
+}

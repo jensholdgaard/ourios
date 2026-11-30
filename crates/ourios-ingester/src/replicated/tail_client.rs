@@ -66,9 +66,10 @@ pub struct TailReader {
 }
 
 /// How many of a group's reads a peer that answered it does not host the
-/// group is asked last for, before it is taken in turn again: a tail-pool
-/// change (§3.8) can make it a host. A starting value; a peer asked in turn
-/// that still does not host the group costs one call.
+/// group, or could not answer, is asked last for, before it is taken in
+/// turn again: a tail-pool change (§3.8) can make it a host, and a failed
+/// peer can recover. A starting value; a peer asked in turn that still
+/// cannot serve the group costs one call.
 const ABSENT_FOR_READS: u32 = 16;
 
 /// What the reader keeps between reads.
@@ -167,7 +168,12 @@ impl TailReader {
                 }
                 Err(Asked::TooOld) => return Err(TailFailure::TooOld { group: cut.group }),
                 Err(Asked::NotHosted) => self.lost(cut.group, &peer),
-                Err(Asked::Failed(why)) => reason = format!("{peer}: {why}"),
+                Err(Asked::Failed(why)) => {
+                    // A peer that cannot answer is asked last too, so
+                    // reads spread across the peers that do.
+                    self.lost(cut.group, &peer);
+                    reason = format!("{peer}: {why}");
+                }
             }
         }
         Err(TailFailure::Unavailable {

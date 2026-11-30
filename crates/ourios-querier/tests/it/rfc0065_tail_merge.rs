@@ -692,3 +692,41 @@ async fn a_compile_time_map_is_not_reused_to_render_after_the_read() {
         }]
     );
 }
+
+/// A tail whose replicated layout cannot be read, so no group is known.
+#[derive(Debug)]
+struct NoLayout;
+
+impl TailSource for NoLayout {
+    fn cuts<'a>(&'a self, _: &'a TenantId) -> TailFuture<'a, Cuts> {
+        Box::pin(async { Err(TailError::LayoutUnavailable) })
+    }
+
+    fn read<'a>(
+        &'a self,
+        _: &'a TenantId,
+        _: &'a Cuts,
+        _: Option<(u64, u64)>,
+    ) -> TailFuture<'a, TailRead> {
+        Box::pin(async { Ok(TailRead::default()) })
+    }
+}
+
+/// RFC 0065 §3.8: a querier that cannot read the replicated layout knows
+/// no group's tail, so the query fails rather than answer without it.
+#[tokio::test]
+async fn an_unreadable_layout_fails_the_query() {
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let store = Store::local(bucket.path()).expect("store");
+    publish(&store, &records("a", 0..3));
+    let querier = Querier::new(bucket.path()).with_tail(Arc::new(NoLayout));
+
+    let error = run(&querier, "true | count", None)
+        .await
+        .expect_err("fails");
+
+    assert!(
+        matches!(error, QueryError::TailLayoutUnavailable),
+        "{error:?}"
+    );
+}

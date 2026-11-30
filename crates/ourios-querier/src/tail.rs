@@ -93,6 +93,9 @@ pub enum TailError {
     TooOld { group: u32 },
     /// The group's tail cannot be read.
     Unavailable { group: u32 },
+    /// The replicated layout cannot be read, so the tenant's group is not
+    /// known (RFC 0065 §3.8).
+    LayoutUnavailable,
 }
 
 /// The tail rows of `read` as batches in the scan's schema: the record
@@ -146,6 +149,7 @@ impl From<TailError> for Failure {
         match error {
             TailError::TooOld { group } => Self::TooOld { group },
             TailError::Unavailable { group } => Self::Query(QueryError::TailUnavailable { group }),
+            TailError::LayoutUnavailable => Self::Query(QueryError::TailLayoutUnavailable),
         }
     }
 }

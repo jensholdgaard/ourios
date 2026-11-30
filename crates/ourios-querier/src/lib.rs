@@ -354,8 +354,8 @@ pub struct Querier {
     /// acquisition instead of each running their own.
     template_maps: Arc<map_flight::TemplateMapFlights>,
     /// The replicated WAL's tail (RFC 0065 §6.7), scanned beside the
-    /// Parquet listing; `None` on the local backend.
-    tail: Option<Arc<dyn tail::TailSource>>,
+    /// Parquet listing, or the check that the store holds none.
+    tail: tail::Tailing,
 }
 
 /// The object-store URL scheme/authority the S3 scan registers its
@@ -518,7 +518,7 @@ impl Querier {
             backend: Backend::Local(bucket_root.into()),
             promoted: ourios_parquet::PromotedAttributes::default(),
             template_maps: Arc::default(),
-            tail: None,
+            tail: tail::Tailing::Off,
         }
     }
 
@@ -541,7 +541,15 @@ impl Querier {
     /// files (RFC 0065 §6.7), each row counted once by its ingest position.
     #[must_use]
     pub fn with_tail(mut self, source: Arc<dyn tail::TailSource>) -> Self {
-        self.tail = Some(source);
+        self.tail = tail::Tailing::Read(source);
+        self
+    }
+
+    /// Read no tail, but run `check` before every query, so one fails
+    /// rather than answer without a tail the store holds (RFC 0065 §3.8).
+    #[must_use]
+    pub fn with_no_tail_check(mut self, check: Arc<dyn tail::NoTailCheck>) -> Self {
+        self.tail = tail::Tailing::Checked(check);
         self
     }
 
@@ -569,7 +577,7 @@ impl Querier {
             backend,
             promoted: ourios_parquet::PromotedAttributes::default(),
             template_maps: Arc::default(),
-            tail: None,
+            tail: tail::Tailing::Off,
         })
     }
 
@@ -809,6 +817,7 @@ impl Querier {
         tenant: &TenantId,
         now_unix_nano: u64,
     ) -> Result<DriftResult, QueryError> {
+        self.check_no_tail().await?;
         drift::run_drift(self.backend.store_ref(), query, tenant, now_unix_nano).await
     }
 
@@ -1536,7 +1545,7 @@ mod tests {
                 backend: Backend::Remote(store),
                 promoted: ourios_parquet::PromotedAttributes::default(),
                 template_maps: Arc::default(),
-                tail: None,
+                tail: tail::Tailing::Off,
             };
             (querier, counter.expect("wrapped"))
         }

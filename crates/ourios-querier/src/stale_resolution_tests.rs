@@ -74,7 +74,7 @@ fn hooked_querier(root: &Path, hook: GetHook) -> Querier {
         backend: Backend::Remote(store),
         promoted: ourios_parquet::PromotedAttributes::default(),
         template_maps: Arc::default(),
-        tail: None,
+        tail: crate::tail::Tailing::Off,
     }
 }
 

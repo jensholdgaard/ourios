@@ -459,9 +459,9 @@ pub(crate) fn error_type(error: &QueryError) -> &'static str {
         QueryError::TenantRequired => "tenant_required",
         QueryError::InvalidQuery { .. } => "invalid_query",
         QueryError::Forbidden { .. } => "permission_denied",
-        QueryError::TailUnavailable { .. } | QueryError::TailLayoutUnavailable => {
-            "tail_unavailable"
-        }
+        QueryError::TailUnavailable { .. }
+        | QueryError::TailLayoutUnavailable
+        | QueryError::TailNotConfigured => "tail_unavailable",
     }
 }
 

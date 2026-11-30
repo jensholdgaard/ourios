@@ -13,6 +13,7 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::Column;
@@ -49,6 +50,31 @@ pub trait TailSource: fmt::Debug + Send + Sync {
         cuts: &'a Cuts,
         window: Option<(u64, u64)>,
     ) -> TailFuture<'a, TailRead>;
+}
+
+/// What a querier does about the replicated tail.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum Tailing {
+    /// Neither read nor checked: a store no replicated WAL writes to.
+    #[default]
+    Off,
+    /// No tail is read, and every query first checks that the store holds
+    /// none (RFC 0065 §3.8).
+    Checked(Arc<dyn NoTailCheck>),
+    /// The tail is read beside the Parquet files (§6.7).
+    Read(Arc<dyn TailSource>),
+}
+
+/// How a querier that reads no tail checks before each query that the
+/// store holds no replicated WAL whose tail it would have to read
+/// (RFC 0065 §3.8). It caches no absence: a layout written after the
+/// querier started, and an export acknowledged right after, must fail
+/// the next query.
+pub trait NoTailCheck: fmt::Debug + Send + Sync {
+    /// `Ok` while the store holds no replicated WAL;
+    /// [`TailError::NotConfigured`] once it does;
+    /// [`TailError::LayoutUnavailable`] when the store cannot say.
+    fn check(&self) -> TailFuture<'_, ()>;
 }
 
 /// The checkpoint cut of each of a tenant's groups.
@@ -96,6 +122,9 @@ pub enum TailError {
     /// The replicated layout cannot be read, so the tenant's group is not
     /// known (RFC 0065 §3.8).
     LayoutUnavailable,
+    /// The store holds a replicated WAL, and this querier reads no tail
+    /// (RFC 0065 §3.8).
+    NotConfigured,
 }
 
 /// The tail rows of `read` as batches in the scan's schema: the record
@@ -150,6 +179,7 @@ impl From<TailError> for Failure {
             TailError::TooOld { group } => Self::TooOld { group },
             TailError::Unavailable { group } => Self::Query(QueryError::TailUnavailable { group }),
             TailError::LayoutUnavailable => Self::Query(QueryError::TailLayoutUnavailable),
+            TailError::NotConfigured => Self::Query(QueryError::TailNotConfigured),
         }
     }
 }
@@ -159,8 +189,24 @@ impl crate::Querier {
     /// `None` without a tail.
     pub(crate) async fn tail_cuts(&self, tenant: &TenantId) -> Result<Option<Cuts>, Failure> {
         match &self.tail {
-            None => Ok(None),
-            Some(source) => Ok(Some(source.cuts(tenant).await?)),
+            Tailing::Off => Ok(None),
+            Tailing::Checked(check) => {
+                check.check().await?;
+                Ok(None)
+            }
+            Tailing::Read(source) => Ok(Some(source.cuts(tenant).await?)),
+        }
+    }
+
+    /// A query that reads no tail: fails when the store holds one it
+    /// should (RFC 0065 §3.8).
+    pub(crate) async fn check_no_tail(&self) -> Result<(), QueryError> {
+        match &self.tail {
+            Tailing::Checked(check) => check
+                .check()
+                .await
+                .map_err(|error| Failure::from(error).into()),
+            Tailing::Off | Tailing::Read(_) => Ok(()),
         }
     }
 
@@ -175,7 +221,7 @@ impl crate::Querier {
         cuts: Option<&Cuts>,
         urls: Vec<ListingTableUrl>,
     ) -> Result<(Vec<ListingTableUrl>, Option<TailRead>), Failure> {
-        let (Some(source), Some(cuts)) = (&self.tail, cuts) else {
+        let (Tailing::Read(source), Some(cuts)) = (&self.tail, cuts) else {
             return Ok((urls, None));
         };
         let read = source.read(scope.tenant, cuts, scope.window).await?;

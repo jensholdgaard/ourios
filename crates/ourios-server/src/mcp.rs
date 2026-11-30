@@ -187,6 +187,10 @@ pub(crate) struct QueryLogsArgs {
     /// Maximum rendered rows to return (default 1000, cap 10000); the
     /// total match count always accompanies the rows.
     limit: Option<u64>,
+    /// Fail, naming what was unread, rather than answer when part of the
+    /// input could not be read (RFC 0065 B17). Default false: the result
+    /// then lists it under `tail_unavailable`.
+    require_complete: Option<bool>,
 }
 
 /// `list_templates` arguments (RFC 0027 §3.2).
@@ -474,13 +478,8 @@ impl OuriosMcp {
         // documented "maximum rendered rows" contract holds.
         let cap = args.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
         cap_rows_unless_aggregation(&mut query.stages, cap);
-        // Until the result names an unread tail (RFC 0065 T4b), a query
-        // fails rather than answer without it.
-        let options = visibility
-            .map_or_else(ourios_querier::QueryOptions::default, |v| {
-                ourios_querier::QueryOptions::default().with_visibility(v)
-            })
-            .with_require_complete();
+        let options =
+            crate::querier::query_options(visibility, args.require_complete.unwrap_or(false));
         let tenant = TenantId::new(tenant_arg);
         let started = std::time::Instant::now();
         let result = self
@@ -508,7 +507,7 @@ impl OuriosMcp {
                     elapsed,
                     crate::querier::query_error_type(&e),
                 );
-                return Err(query_tool_error(&e));
+                return incomplete_tool_error(&e).unwrap_or_else(|| Err(query_tool_error(&e)));
             }
         };
         json_content(&LogQueryResponse::from(&result))
@@ -795,6 +794,19 @@ fn tool_outcome(result: Result<CallToolResult, ErrorData>) -> Result<CallToolRes
         ourios_core::telemetry::record_span_error(&tracing::Span::current(), &e.code.0.to_string());
     }
     result
+}
+
+/// RFC 0065 B17: an incomplete query as a tool error whose structured
+/// content is the endpoint's `incomplete` body; `None` for any other error.
+fn incomplete_tool_error(
+    error: &ourios_querier::QueryError,
+) -> Option<Result<CallToolResult, ErrorData>> {
+    let body = crate::querier::IncompleteDto::of(error)?;
+    Some(
+        serde_json::to_value(body)
+            .map(CallToolResult::structured_error)
+            .map_err(|e| ErrorData::internal_error(format!("encode result: {e}"), None)),
+    )
 }
 
 /// A query-engine failure as a tool error: the engine's `Display` is the

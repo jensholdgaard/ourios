@@ -157,6 +157,10 @@ pub struct QueryOptions {
     /// or a resolver without the graph); `Some` = the caller's two-step
     /// decision, applied at plan time (see [`Visibility`]).
     pub visibility: Option<Visibility>,
+    /// RFC 0065 B17: fail with [`QueryError::Incomplete`] rather than
+    /// answer when part of the input could not be read. Off by default: the
+    /// result then names what was unread ([`QueryResult::tail_unavailable`]).
+    pub require_complete: bool,
 }
 
 impl QueryOptions {
@@ -167,7 +171,16 @@ impl QueryOptions {
         Self {
             elide_count_scan: true,
             visibility: None,
+            require_complete: false,
         }
+    }
+
+    /// These options failing a query whose input could not all be read
+    /// (RFC 0065 B17).
+    #[must_use]
+    pub fn with_require_complete(mut self) -> Self {
+        self.require_complete = true;
+        self
     }
 
     /// These options with the RFC 0047 §3.4 visibility decision attached.
@@ -214,6 +227,10 @@ pub struct QueryResult {
     /// equivalence; the plain-string shape keeps it engine-free (§4.6) and
     /// directly serializable on the RFC 0016 endpoint.
     pub aggregate: Option<Vec<AggregateGroup>>,
+    /// RFC 0065 B17: the replication groups whose tail could not be read,
+    /// sorted. The result holds their records already in Parquet, not those
+    /// still only in the tail. Empty when every tail was read.
+    pub tail_unavailable: Vec<u32>,
     /// **Template-map acquisition bytes** (RFC 0033 §3.6, amending the
     /// pre-0033 audit-stream-only meaning): the total bytes fetched to
     /// obtain the body-rendering capability behind the returned `records`,
@@ -313,8 +330,17 @@ pub enum QueryError {
     /// the column: it is configuration, not data.
     Forbidden { column: String },
     /// A group the tenant is in has a tail that cannot be read (RFC 0065
-    /// §6.7). The query fails rather than return fewer records.
+    /// §6.7). No longer returned: an unreadable tail is named in
+    /// [`QueryResult::tail_unavailable`], or with
+    /// [`QueryOptions::require_complete`] fails as [`Self::Incomplete`].
     TailUnavailable { group: u32 },
+    /// Part of the input could not be read and the caller required a
+    /// complete answer (RFC 0065 B17): the groups whose tail, and the
+    /// objects of the store, that were unread, each sorted.
+    Incomplete {
+        tail_unavailable: Vec<u32>,
+        parquet_unavailable: Vec<String>,
+    },
     /// The replicated layout cannot be read, so no group's tail is known
     /// (RFC 0065 §3.8): the query fails rather than answer without it.
     TailLayoutUnavailable,
@@ -339,6 +365,14 @@ impl std::fmt::Display for QueryError {
             Self::TailUnavailable { group } => {
                 write!(f, "the tail of group {group} cannot be read")
             }
+            Self::Incomplete {
+                tail_unavailable,
+                parquet_unavailable,
+            } => write!(
+                f,
+                "the query's input could not all be read: the tail of groups \
+                 {tail_unavailable:?}, the objects {parquet_unavailable:?}"
+            ),
             Self::TailLayoutUnavailable => {
                 write!(f, "the replicated layout cannot be read, so no tail can be")
             }

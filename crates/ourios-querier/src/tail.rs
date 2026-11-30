@@ -161,13 +161,24 @@ pub(crate) enum Failure {
     TooOld {
         group: u32,
     },
+    /// These groups' tails cannot be read.
+    Unavailable {
+        groups: Vec<u32>,
+    },
     Query(QueryError),
 }
 
 impl From<Failure> for QueryError {
     fn from(failure: Failure) -> Self {
         match failure {
-            Failure::TooOld { group } => Self::TailUnavailable { group },
+            Failure::TooOld { group } => Self::Incomplete {
+                tail_unavailable: vec![group],
+                parquet_unavailable: Vec::new(),
+            },
+            Failure::Unavailable { groups } => Self::Incomplete {
+                tail_unavailable: groups,
+                parquet_unavailable: Vec::new(),
+            },
             Failure::Query(error) => error,
         }
     }
@@ -177,7 +188,9 @@ impl From<TailError> for Failure {
     fn from(error: TailError) -> Self {
         match error {
             TailError::TooOld { group } => Self::TooOld { group },
-            TailError::Unavailable { group } => Self::Query(QueryError::TailUnavailable { group }),
+            TailError::Unavailable { group } => Self::Unavailable {
+                groups: vec![group],
+            },
             TailError::LayoutUnavailable => Self::Query(QueryError::TailLayoutUnavailable),
             TailError::NotConfigured => Self::Query(QueryError::TailNotConfigured),
         }
@@ -280,6 +293,17 @@ impl crate::Querier {
             .map_err(Failure::Query)?;
         Ok((urls, Some(read)))
     }
+}
+
+/// The groups of `cuts`, sorted: those whose tail a failed read leaves
+/// unread.
+pub(crate) fn groups(cuts: Option<&Cuts>) -> Vec<u32> {
+    let mut groups: Vec<u32> = cuts
+        .map(|cuts| cuts.0.iter().map(|cut| cut.group).collect())
+        .unwrap_or_default();
+    groups.sort_unstable();
+    groups.dedup();
+    groups
 }
 
 /// A scan's inputs (§6.7 step 4): the files no other input can share a

@@ -462,6 +462,7 @@ pub(crate) fn error_type(error: &QueryError) -> &'static str {
         QueryError::TailUnavailable { .. }
         | QueryError::TailLayoutUnavailable
         | QueryError::TailNotConfigured => "tail_unavailable",
+        QueryError::Incomplete { .. } => "incomplete",
     }
 }
 

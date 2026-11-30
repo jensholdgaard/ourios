@@ -281,6 +281,9 @@ async fn a_too_old_cut_restarts_the_read() {
 /// B17, until the response can name it: a tail that cannot be read fails
 /// the query rather than return fewer records.
 #[tokio::test]
+#[ignore = "superseded by RFC 0065 T4 (B17): an unreadable tail is reported beside the \
+            Parquet results, or fails only with require_complete; see \
+            an_unreadable_tail_is_reported_beside_the_parquet_results"]
 async fn an_unreadable_tail_fails_the_query() {
     let bucket = tempfile::TempDir::new().expect("temp");
     let store = Store::local(bucket.path()).expect("store");
@@ -880,4 +883,112 @@ async fn a_promotion_only_the_tail_carries_filters_across_files_and_tail() {
         .expect("a numeric filter on the promoted column");
 
     assert_eq!(count.aggregate.expect("count")[0].count, 1);
+}
+
+/// `query` with `options`, for tenant "a".
+async fn run_with(
+    querier: &Querier,
+    dsl: &str,
+    options: QueryOptions,
+) -> Result<QueryResult, QueryError> {
+    let query = ourios_querier::dsl::parse(dsl).expect("parse DSL");
+    querier
+        .run_query_with(
+            &query,
+            &TenantId::new("a"),
+            NOW,
+            DEFAULT_WINDOW_NS,
+            Some(&no_aliases()),
+            options,
+        )
+        .await
+}
+
+/// RFC 0065 B17: a group whose tail cannot be read leaves the query its
+/// Parquet results, and the response names the group, so the missing
+/// records never read as "nothing happened".
+#[tokio::test]
+async fn an_unreadable_tail_is_reported_beside_the_parquet_results() {
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let store = Store::local(bucket.path()).expect("store");
+    publish(&store, &records("a", 0..3));
+    let tail = FakeTail {
+        unavailable: true,
+        ..FakeTail::default()
+    };
+    let querier = Querier::new(bucket.path()).with_tail(Arc::new(tail));
+
+    let result = run(&querier, "true | count", None).await.expect("query");
+
+    assert_eq!(result.aggregate.expect("count")[0].count, 3);
+    assert_eq!(result.tail_unavailable, [GROUP]);
+}
+
+/// RFC 0065 B17: a cut still below the tail after the bounded restarts is
+/// reported the same way.
+#[tokio::test]
+async fn a_cut_too_old_past_the_restarts_is_reported() {
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let store = Store::local(bucket.path()).expect("store");
+    publish(&store, &records("a", 0..3));
+    let tail = FakeTail {
+        too_old: AtomicUsize::new(usize::MAX),
+        ..FakeTail::default()
+    };
+    let querier = Querier::new(bucket.path()).with_tail(Arc::new(tail));
+
+    let result = run(&querier, "true | count", None).await.expect("query");
+
+    assert_eq!(result.aggregate.expect("count")[0].count, 3);
+    assert_eq!(result.tail_unavailable, [GROUP]);
+}
+
+/// RFC 0065 B17: with `require_complete` an unreadable tail fails the query,
+/// naming the group, and returns no rows.
+#[tokio::test]
+async fn require_complete_fails_an_unreadable_tail() {
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let store = Store::local(bucket.path()).expect("store");
+    publish(&store, &records("a", 0..3));
+    let tail = FakeTail {
+        unavailable: true,
+        ..FakeTail::default()
+    };
+    let querier = Querier::new(bucket.path()).with_tail(Arc::new(tail));
+
+    let error = run_with(
+        &querier,
+        "true | count",
+        QueryOptions::default().with_require_complete(),
+    )
+    .await
+    .expect_err("incomplete");
+
+    assert!(
+        matches!(
+            &error,
+            QueryError::Incomplete { tail_unavailable, parquet_unavailable }
+                if tail_unavailable == &[GROUP] && parquet_unavailable.is_empty()
+        ),
+        "{error:?}"
+    );
+}
+
+/// A complete result is unchanged by `require_complete`, and names nothing.
+#[tokio::test]
+async fn require_complete_answers_a_complete_query() {
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let querier =
+        Querier::new(bucket.path()).with_tail(Arc::new(FakeTail::with_rows(records("a", 0..3))));
+
+    let result = run_with(
+        &querier,
+        "true | count",
+        QueryOptions::default().with_require_complete(),
+    )
+    .await
+    .expect("complete");
+
+    assert_eq!(result.aggregate.expect("count")[0].count, 3);
+    assert!(result.tail_unavailable.is_empty());
 }

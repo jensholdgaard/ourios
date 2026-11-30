@@ -15,20 +15,20 @@ use ourios_parquet::Store;
 type BoxStream<T> = futures::stream::BoxStream<'static, T>;
 
 /// Switches the store returned with it.
-pub(super) struct Outage(Arc<AtomicBool>);
+pub(crate) struct Outage(Arc<AtomicBool>);
 
 impl Outage {
-    pub(super) fn begin(&self) {
+    pub(crate) fn begin(&self) {
         self.0.store(true, Ordering::SeqCst);
     }
 
-    pub(super) fn end(&self) {
+    pub(crate) fn end(&self) {
         self.0.store(false, Ordering::SeqCst);
     }
 }
 
 /// `store`, behind a switch that takes it down.
-pub(super) fn over(store: Store) -> (Store, Outage) {
+pub(crate) fn over(store: Store) -> (Store, Outage) {
     let down = Arc::new(AtomicBool::new(false));
     let switch = Arc::clone(&down);
     let wrapped = store.wrap_backend(move |inner| {

@@ -160,5 +160,9 @@ harness = false
 name = "attr_predicate"
 harness = false
 
+[[bench]]
+name = "tail_dedup"
+harness = false
+
 [lints]
 workspace = true

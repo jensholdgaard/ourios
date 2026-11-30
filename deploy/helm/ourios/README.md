@@ -711,7 +711,10 @@ delete, scoped to the prefixes it deletes in and never `miner/`:
 }
 ```
 
-The querier's, with the optional template-map cache grant:
+The querier's, with the optional template-map cache grant. The
+`wal/replicated/` read is for the replicated backend, whose layout,
+group formations and checkpoints a querier reads to find the tail (RFC
+0065 §3.8); it is read-only, and a denied read fails the query.
 
 ```json
 {
@@ -722,7 +725,8 @@ The querier's, with the optional template-map cache grant:
       "Action": "s3:GetObject",
       "Resource": [
         "arn:aws:s3:::<bucket>/<prefix>/data/*",
-        "arn:aws:s3:::<bucket>/<prefix>/audit/*"
+        "arn:aws:s3:::<bucket>/<prefix>/audit/*",
+        "arn:aws:s3:::<bucket>/<prefix>/wal/replicated/*"
       ]
     },
     {
@@ -735,7 +739,13 @@ The querier's, with the optional template-map cache grant:
       "Action": "s3:ListBucket",
       "Resource": "arn:aws:s3:::<bucket>",
       "Condition": {
-        "StringLike": { "s3:prefix": ["<prefix>/data/*", "<prefix>/audit/*"] }
+        "StringLike": {
+          "s3:prefix": [
+            "<prefix>/data/*",
+            "<prefix>/audit/*",
+            "<prefix>/wal/replicated/*"
+          ]
+        }
       }
     },
     {

@@ -6,7 +6,7 @@
 mod durability;
 mod failover;
 mod forwarding;
-mod outage;
+pub(crate) mod outage;
 mod spans;
 
 use std::num::NonZeroU32;

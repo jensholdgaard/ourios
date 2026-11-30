@@ -160,6 +160,7 @@ auth:
 | `OURIOS_TEMPLATE_IDS_ALLOW_BOOTSTRAP` / `receiver.template_ids_allow_bootstrap` | authorise the one-time template-id bootstrap over existing data, for the upgrade to RFC 0059 only (default off); see [the bootstrap's cost](#the-template-id-bootstrap) |
 | `OURIOS_QUERIER_ENABLED` / `OURIOS_QUERIER_HTTP_ADDR` / `OURIOS_QUERIER_DEFAULT_WINDOW_SECS` | querier role |
 | `OURIOS_QUERIER_MCP_ENABLED` | the `/mcp` agent surface (RFC 0027) |
+| `OURIOS_QUERIER_TAIL_PEERS` / `querier.tail.tail_peers` | the tail pool a querier reads the replicated WAL's tail from; see [the querier's tail](#the-queriers-tail) |
 | `OURIOS_COMPACTION_ENABLED` / `OURIOS_COMPACTION_INTERVAL_SECS` | background compactor |
 
 Auth configuration is **file-only** — there are deliberately no
@@ -309,6 +310,47 @@ Changing the voting layout is not supported yet. `tail_peers`,
 change at any time. Each replica also writes its identity to
 `wal_root/replica.id` on its first start; a start that finds that file
 unreadable or malformed fails rather than replacing it.
+
+### The querier's tail
+
+A replicated WAL acknowledges records before they reach Parquet. A
+querier reads those records from the tail replicas under `querier.tail`
+([RFC 0065](../rfcs/0065-replicated-wal.md) §3.8):
+
+| Key | Meaning |
+|---|---|
+| `tail_peers` | the tail pool, `id=host:port,…`, in the receivers' `tail_peers` format |
+| `tls` | file-only; the querier's client certificate and the CA it verifies the tail replicas against (`client_ca_file` required) |
+
+```yaml
+querier:
+  enabled: true
+  tail:
+    tail_peers: ${env:OURIOS_QUERIER_TAIL_PEERS}
+    tls:
+      cert_file: /etc/ourios/querier-tls/tls.crt
+      key_file: /etc/ourios/querier-tls/tls.key
+      client_ca_file: /etc/ourios/querier-tls/ca.crt
+```
+
+Set both keys or neither. One without the other, a `tls` block without
+`client_ca_file`, or a malformed `tail_peers` fails startup naming the
+key. Because `tls` is file-only, `OURIOS_QUERIER_TAIL_PEERS` alone is
+refused. The querier's certificate identity must be listed in the
+receivers' `tail_clients`.
+
+The querier takes the voting layout from the store's
+`wal/replicated/cluster.json`, not from its own configuration. Its store
+credentials need read access to `wal/replicated/`. A read the store
+denies fails the query; it is never treated as "not replicated".
+`tail_peers` may differ from the receivers' while the tail pool changes.
+A peer that no longer hosts a group is asked last.
+
+A query fails rather than return fewer records when it cannot read a
+group's tail. A querier **without** `querier.tail` refuses to start over
+a store that holds a replicated layout, naming `querier.tail`. It also
+checks for one before every query, so a layout written after it started
+fails its next query.
 
 ## Listener TLS
 

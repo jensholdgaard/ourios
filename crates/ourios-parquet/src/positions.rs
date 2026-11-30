@@ -7,8 +7,12 @@
 //! positions as a [`Span`], so the test costs one ranged read per file and
 //! never a row.
 
+use std::future::Future;
 use std::ops::RangeInclusive;
 use std::path::Path;
+
+use object_store::path::Path as ObjectPath;
+use object_store::{GetOptions, GetRange, ObjectStore};
 
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader};
@@ -18,7 +22,7 @@ use crate::audit_reader::AuditReaderError;
 use crate::columns;
 use crate::id_max::FOOTER_PREFETCH_BYTES;
 use crate::panic_boundary::guard_decode;
-use crate::store::{Store, StoreError};
+use crate::store::{Store, StoreError, Suffix};
 
 /// Positions within these groups and sequence ranges.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,15 +108,45 @@ impl std::error::Error for PositionsError {
 ///
 /// [`PositionsError`] when the read fails or the footer does not parse.
 pub async fn object_positions(store: &Store, key: &str) -> Result<FilePositions, PositionsError> {
+    read_positions(key, |want| store.get_suffix(key, want)).await
+}
+
+/// [`object_positions`] over a raw object store, as a query engine holds
+/// one, at its full `location`.
+///
+/// # Errors
+///
+/// As [`object_positions`].
+pub async fn located_positions(
+    store: &dyn ObjectStore,
+    location: &ObjectPath,
+) -> Result<FilePositions, PositionsError> {
+    read_positions(location.as_ref(), |want| async move {
+        let options = GetOptions::default().with_range(Some(GetRange::Suffix(want)));
+        let got = store
+            .get_opts(location, options)
+            .await
+            .map_err(StoreError::Backend)?;
+        let object_size = got.meta.size;
+        let bytes = got.bytes().await.map_err(StoreError::Backend)?;
+        Ok(Suffix { bytes, object_size })
+    })
+    .await
+}
+
+/// Read the footer of the file named `key` through `suffix`, which fetches
+/// its last bytes, growing the read until the footer fits.
+async fn read_positions<F, R>(key: &str, mut suffix: F) -> Result<FilePositions, PositionsError>
+where
+    F: FnMut(u64) -> R,
+    R: Future<Output = Result<Suffix, StoreError>>,
+{
     let mut want = FOOTER_PREFETCH_BYTES;
     loop {
-        let tail = store
-            .get_suffix(key, want)
-            .await
-            .map_err(|source| PositionsError::Store {
-                key: key.to_owned(),
-                source: Box::new(source),
-            })?;
+        let tail = suffix(want).await.map_err(|source| PositionsError::Store {
+            key: key.to_owned(),
+            source: Box::new(source),
+        })?;
         let footer =
             footer_positions(Path::new(key), &tail.bytes, tail.object_size).map_err(|source| {
                 PositionsError::Decode {

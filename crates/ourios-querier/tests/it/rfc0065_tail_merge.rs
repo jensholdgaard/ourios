@@ -817,3 +817,20 @@ async fn a_querier_without_a_tail_fails_once_the_store_is_replicated() {
         "{error:?}"
     );
 }
+
+/// RFC 0065 §6.7 step 4 (B16, B19): two live files holding the same
+/// positions, a replay after a failover, count each record once, while a
+/// third file sharing none is scanned beside them.
+#[tokio::test]
+async fn files_sharing_positions_count_once_beside_one_that_shares_none() {
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let store = Store::local(bucket.path()).expect("store");
+    publish(&store, &records("a", 0..5));
+    publish(&store, &records("a", 3..8));
+    publish(&store, &records("a", 20..23));
+    let querier = Querier::new(bucket.path());
+
+    let count = run(&querier, "true | count", None).await.expect("query");
+
+    assert_eq!(count.aggregate.expect("count")[0].count, 8 + 3);
+}

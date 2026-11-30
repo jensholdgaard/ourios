@@ -197,3 +197,19 @@ fn null_positions_add_no_span() {
         FilePositions::Spans(vec![span(2..=2, 7..=7), span(2..=2, 9..=9)])
     );
 }
+
+/// A query engine reads the same positions through the raw object store
+/// it holds, at the file's full location.
+#[tokio::test]
+async fn a_raw_object_store_reads_the_same_positions() {
+    let store = Store::in_memory();
+    let key = write(&store, &[at(5, 1), at(5, 3)], true);
+
+    let raw = store.object_store();
+    let located =
+        super::located_positions(raw.as_ref(), &object_store::path::Path::from(key.as_str()))
+            .await
+            .expect("positions");
+
+    assert_eq!(located, FilePositions::Spans(vec![span(5..=5, 1..=3)]));
+}

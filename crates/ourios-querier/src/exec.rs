@@ -10,32 +10,6 @@ use super::*;
 use futures::{StreamExt, TryStreamExt};
 use ourios_parquet::PromotedAttributes;
 
-/// How [`register_listing_table`] derives the table schema.
-pub(crate) enum SchemaMode<'a> {
-    /// Per-file inference merged to the **union** schema with the
-    /// promoted no-coercion expression adapter — the data path.
-    /// The union is load-bearing (RFC0007.4 / RFC 0005 §3.9, and
-    /// since RFC 0022 for predicate compilation: `attr_match` gates
-    /// the promoted-column arms on the post-union schema). A bare
-    /// `ListingTableConfig::infer_schema` infers from the *first*
-    /// table path only — with per-file URLs that is one arbitrary
-    /// file, not the union — so this arm infers per file and merges,
-    /// reading up to `execution.meta_fetch_concurrency` footers at
-    /// once. RFC 0042 §3.3: a declared promoted key's class fixes
-    /// its union-schema type; an undeclared promoted-column conflict
-    /// resolves to Utf8; the per-file expression adapter reads a
-    /// type-mismatched promoted column as absent (typed NULL) —
-    /// `DataFusion`'s default adapter would cast, and Arrow's safe
-    /// Utf8→Int64 cast *parses* string content, the coercion §3.3
-    /// forbids.
-    Union(&'a PromotedAttributes),
-    /// Bare first-file inference — the audit path, whose files share
-    /// one schema by construction (the RFC 0005 §3.7 writer). The
-    /// first-file-only caveat above is why this arm is an explicit
-    /// choice, not a default.
-    Infer,
-}
-
 /// The session every query path runs on.
 ///
 /// `execution.collect_statistics` is **off** deliberately (RFC 0021
@@ -102,68 +76,107 @@ mod session_tests {
 /// decoder handles both view and plain string/binary arrays
 /// (RFC 0021 / RFC0021.4), so no `schema_force_view_types` override
 /// is needed.
+///
+/// The schema is the **first file's**: the audit path's files share one
+/// schema by construction (the RFC 0005 §3.7 writer). The data path's files
+/// do not, so it merges every file's with [`union_schema`].
 pub(crate) async fn register_listing_table(
     ctx: &SessionContext,
     name: &str,
     urls: Vec<ListingTableUrl>,
-    mode: SchemaMode<'_>,
 ) -> Result<datafusion::dataframe::DataFrame, QueryError> {
-    let options =
-        ListingOptions::new(Arc::new(ParquetFormat::default())).with_file_extension(".parquet");
-    let config = match mode {
-        SchemaMode::Union(promoted) => {
-            // A footer read per file, so one at a time a many-file query
-            // waits out the sum of the round trips. `buffered` keeps the
-            // results in `urls` order: the merge sees what the serial loop
-            // fed it.
-            let state = ctx.state();
-            let concurrency = state
-                .config_options()
-                .execution
-                .meta_fetch_concurrency
-                .get();
-            // Collected before streaming: a `map` closure over borrowed
-            // URLs makes the future fail the `Send` bound a spawned query
-            // needs ("FnOnce is not general enough").
-            let reads: Vec<_> = urls
-                .iter()
-                .map(|url| options.infer_schema(&state, url))
-                .collect();
-            let schemas: Vec<datafusion::arrow::datatypes::Schema> = futures::stream::iter(reads)
-                .buffered(concurrency)
-                .map_ok(|schema| schema.as_ref().clone())
-                .try_collect()
-                .await
-                .map_err(storage_err)?;
-            let file_schema = schema_adapt::merge_scanned_schemas(schemas, promoted)
-                .map_err(|detail| QueryError::Storage { detail })?;
-            ListingTableConfig::new_with_multi_paths(urls)
-                .with_listing_options(options)
-                .with_schema(Arc::new(file_schema))
-                .with_expr_adapter_factory(Arc::new(schema_adapt::PromotedNoCoercionFactory))
-        }
-        SchemaMode::Infer => ListingTableConfig::new_with_multi_paths(urls)
-            .with_listing_options(options)
-            .infer_schema(&ctx.state())
-            .await
-            .map_err(storage_err)?,
-    };
+    let config = ListingTableConfig::new_with_multi_paths(urls)
+        .with_listing_options(parquet_listing())
+        .infer_schema(&ctx.state())
+        .await
+        .map_err(storage_err)?;
+    register(ctx, name, config).await
+}
+
+fn parquet_listing() -> ListingOptions {
+    ListingOptions::new(Arc::new(ParquetFormat::default())).with_file_extension(".parquet")
+}
+
+/// The union of `urls`' file schemas, the data path's table schema.
+///
+/// The union is load-bearing (RFC0007.4 / RFC 0005 §3.9, and since RFC 0022
+/// for predicate compilation: `attr_match` gates the promoted-column arms on
+/// the post-union schema). A bare `ListingTableConfig::infer_schema` infers
+/// from the *first* table path only, one arbitrary file with per-file URLs,
+/// so this infers per file and merges, reading up to
+/// `execution.meta_fetch_concurrency` footers at once. RFC 0042 §3.3: a
+/// declared promoted key's class fixes its union-schema type; an undeclared
+/// promoted-column conflict resolves to Utf8; the per-file expression adapter
+/// ([`union_table`]) reads a type-mismatched promoted column as absent (typed
+/// NULL) — `DataFusion`'s default adapter would cast, and Arrow's safe
+/// Utf8→Int64 cast *parses* string content, the coercion §3.3 forbids.
+pub(crate) async fn union_schema(
+    ctx: &SessionContext,
+    urls: &[ListingTableUrl],
+    promoted: &PromotedAttributes,
+) -> Result<datafusion::arrow::datatypes::Schema, QueryError> {
+    let options = parquet_listing();
+    // A footer read per file, so one at a time a many-file query waits out
+    // the sum of the round trips. `buffered` keeps the results in `urls`
+    // order: the merge sees what the serial loop fed it.
+    let state = ctx.state();
+    let concurrency = state
+        .config_options()
+        .execution
+        .meta_fetch_concurrency
+        .get();
+    // Collected before streaming: a `map` closure over borrowed URLs makes
+    // the future fail the `Send` bound a spawned query needs ("FnOnce is
+    // not general enough").
+    let reads: Vec<_> = urls
+        .iter()
+        .map(|url| options.infer_schema(&state, url))
+        .collect();
+    let schemas: Vec<datafusion::arrow::datatypes::Schema> = futures::stream::iter(reads)
+        .buffered(concurrency)
+        .map_ok(|schema| schema.as_ref().clone())
+        .try_collect()
+        .await
+        .map_err(storage_err)?;
+    schema_adapt::merge_scanned_schemas(schemas, promoted)
+        .map_err(|detail| QueryError::Storage { detail })
+}
+
+/// Register `urls` as listing table `name` read as `schema`, which
+/// [`union_schema`] inferred for them or a superset of them.
+pub(crate) async fn union_table(
+    ctx: &SessionContext,
+    name: &str,
+    urls: Vec<ListingTableUrl>,
+    schema: datafusion::arrow::datatypes::Schema,
+) -> Result<datafusion::dataframe::DataFrame, QueryError> {
+    let config = ListingTableConfig::new_with_multi_paths(urls)
+        .with_listing_options(parquet_listing())
+        .with_schema(Arc::new(schema))
+        .with_expr_adapter_factory(Arc::new(schema_adapt::PromotedNoCoercionFactory));
+    register(ctx, name, config).await
+}
+
+async fn register(
+    ctx: &SessionContext,
+    name: &str,
+    config: ListingTableConfig,
+) -> Result<datafusion::dataframe::DataFrame, QueryError> {
     let table = ListingTable::try_new(config).map_err(storage_err)?;
     ctx.register_table(name, Arc::new(table))
         .map_err(storage_err)?;
     ctx.table(name).await.map_err(storage_err)
 }
 
-/// The data path's [`register_listing_table`] (union schema), as the
-/// RFC 0038 §3.7.2 `infer schema` phase: every resolved file's `HEAD` and
-/// footer read happen here, before the scan, and would otherwise sit under
-/// the query's root with no span.
-pub(crate) async fn register_logs_table(
+/// The data path's [`union_schema`], as the RFC 0038 §3.7.2 `infer schema`
+/// phase: every resolved file's `HEAD` and footer read happen here, before
+/// the scan, and would otherwise sit under the query's root with no span.
+pub(crate) async fn infer_logs_schema(
     ctx: &SessionContext,
-    urls: Vec<ListingTableUrl>,
+    urls: &[ListingTableUrl],
     promoted: &PromotedAttributes,
     tenant: &TenantId,
-) -> Result<datafusion::dataframe::DataFrame, QueryError> {
+) -> Result<datafusion::arrow::datatypes::Schema, QueryError> {
     let span = tracing::info_span!(
         "infer schema",
         otel.kind = "internal",
@@ -173,13 +186,8 @@ pub(crate) async fn register_logs_table(
     );
     // Boxed: the phase wrappers inline the whole inference into every
     // query future that awaits it.
-    let registered = Box::pin(register_listing_table(
-        ctx,
-        "logs",
-        urls,
-        SchemaMode::Union(promoted),
-    ));
-    crate::phase::in_phase_async(&span, registered)
+    let inferred = Box::pin(union_schema(ctx, urls, promoted));
+    crate::phase::in_phase_async(&span, inferred)
         .await
         .inspect_err(|e| {
             ourios_core::telemetry::record_span_error(&span, crate::template_map::error_type(e));
@@ -227,6 +235,17 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use parquet::arrow::ArrowWriter;
 
+    /// The data path's table: the union of `urls`' schemas.
+    async fn union_listing(
+        ctx: &SessionContext,
+        name: &str,
+        urls: Vec<ListingTableUrl>,
+        promoted: &PromotedAttributes,
+    ) -> Result<datafusion::dataframe::DataFrame, QueryError> {
+        let schema = union_schema(ctx, &urls, promoted).await?;
+        union_table(ctx, name, urls, schema).await
+    }
+
     /// Write a one-batch parquet file at `path` with the given fields.
     fn write_file(path: &std::path::Path, fields: Vec<Field>, batch_cols: Vec<ArrayRef>) {
         let schema = Arc::new(Schema::new(fields));
@@ -270,23 +289,18 @@ mod tests {
         ]
     }
 
-    /// `Union` sees every scanned file's columns; `Infer` is the
-    /// documented first-file-only shape — the divergence this enum
-    /// makes an explicit argument.
+    /// The data path's union sees every scanned file's columns;
+    /// [`register_listing_table`] is the documented first-file-only
+    /// shape the audit path chooses.
     #[tokio::test]
     async fn union_merges_where_infer_takes_the_first_file() {
         let dir = tempfile::tempdir().expect("tmp");
         let promoted = PromotedAttributes::default();
 
         let ctx = SessionContext::new();
-        let df = register_listing_table(
-            &ctx,
-            "union_t",
-            two_divergent_files(dir.path()),
-            SchemaMode::Union(&promoted),
-        )
-        .await
-        .expect("union registers");
+        let df = union_listing(&ctx, "union_t", two_divergent_files(dir.path()), &promoted)
+            .await
+            .expect("union registers");
         let names: Vec<_> = df
             .schema()
             .fields()
@@ -296,14 +310,9 @@ mod tests {
         assert!(names.contains(&"only_a".to_string()) && names.contains(&"only_b".to_string()));
 
         let ctx = SessionContext::new();
-        let df = register_listing_table(
-            &ctx,
-            "infer_t",
-            two_divergent_files(dir.path()),
-            SchemaMode::Infer,
-        )
-        .await
-        .expect("infer registers");
+        let df = register_listing_table(&ctx, "infer_t", two_divergent_files(dir.path()))
+            .await
+            .expect("infer registers");
         let names: Vec<_> = df
             .schema()
             .fields()
@@ -355,7 +364,7 @@ mod tests {
             .collect();
 
         let promoted = PromotedAttributes::default();
-        let df = register_listing_table(&ctx, "t", urls, SchemaMode::Union(&promoted))
+        let df = union_listing(&ctx, "t", urls, &promoted)
             .await
             .expect("registers");
 
@@ -382,14 +391,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let promoted = PromotedAttributes::default();
         let ctx = SessionContext::new();
-        let df = register_listing_table(
-            &ctx,
-            "t",
-            two_divergent_files(dir.path()),
-            SchemaMode::Union(&promoted),
-        )
-        .await
-        .expect("registers");
+        let df = union_listing(&ctx, "t", two_divergent_files(dir.path()), &promoted)
+            .await
+            .expect("registers");
         let (batches, stats) = execute_plan(df, ctx.task_ctx()).await.expect("executes");
         let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(rows, 2, "both files' rows collected");

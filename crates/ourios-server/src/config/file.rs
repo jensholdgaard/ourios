@@ -1092,7 +1092,9 @@ impl QuerierSection {
         self.http_tls.substitute(lookup)?;
         substitute(&mut self.default_window_secs, lookup)?;
         substitute(&mut self.mcp.enabled, lookup)?;
-        self.template_map.refresh.substitute(lookup)
+        self.template_map.refresh.substitute(lookup)?;
+        substitute(&mut self.tail.tail_peers, lookup)?;
+        self.tail.tls.substitute(lookup)
     }
 }
 
@@ -2037,6 +2039,14 @@ querier:
     refresh:
       enabled: ${env:L70}
       interval: ${env:L71}
+  tail:
+    tail_peers: ${env:L91}
+    tls:
+      cert_file: ${env:L92}
+      key_file: ${env:L93}
+      client_ca_file: ${env:L94}
+      min_version: ${env:L95}
+      reload_interval_secs: ${env:L96}
 compaction:
   enabled: ${env:L38}
   interval_secs: ${env:L39}

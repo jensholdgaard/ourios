@@ -832,7 +832,10 @@ fn completeness<'b>(
     if !is_json(headers) {
         return unchanged;
     }
-    let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_slice(body) else {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return unchanged;
+    };
+    let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_str(text) else {
         return unchanged;
     };
     match fields.remove("require_complete") {

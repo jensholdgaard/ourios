@@ -790,10 +790,27 @@ fn now_unix_nano() -> u64 {
 /// `Error` with the JSON-RPC error code as `error.type` (semconv JSON-RPC:
 /// every error code is an error).
 fn tool_outcome(result: Result<CallToolResult, ErrorData>) -> Result<CallToolResult, ErrorData> {
-    if let Err(e) = &result {
-        ourios_core::telemetry::record_span_error(&tracing::Span::current(), &e.code.0.to_string());
+    if let Some(error_type) = failure_type(&result) {
+        ourios_core::telemetry::record_span_error(&tracing::Span::current(), &error_type);
     }
     result
+}
+
+/// The `error.type` a tool call failed with: a protocol error's code, or a
+/// tool error result's structured `error.kind` (RFC 0065 B17's
+/// `incomplete`); `None` for a call that succeeded.
+pub(crate) fn failure_type(result: &Result<CallToolResult, ErrorData>) -> Option<String> {
+    match result {
+        Err(e) => Some(e.code.0.to_string()),
+        Ok(r) if r.is_error == Some(true) => Some(
+            r.structured_content
+                .as_ref()
+                .and_then(|content| content["error"]["kind"].as_str())
+                .unwrap_or("tool_error")
+                .to_owned(),
+        ),
+        Ok(_) => None,
+    }
 }
 
 /// RFC 0065 B17: an incomplete query as a tool error whose structured

@@ -244,3 +244,29 @@ async fn rfc0065_14_query_logs_require_complete_is_a_tool_error_naming_the_tail(
         serde_json::json!([{ "group": GROUP }])
     );
 }
+
+/// An MCP tool error returned as a result, as an incomplete query is, fails
+/// the tool span with its `error.type`, as a protocol error does.
+#[test]
+fn an_incomplete_tool_result_fails_the_tool_span() {
+    use rmcp::model::{CallToolResult, ErrorData};
+
+    let incomplete = CallToolResult::structured_error(serde_json::json!({
+        "error": {"kind": "incomplete", "message": "unread"},
+        "tail_unavailable": [{"group": GROUP}],
+    }));
+    let protocol: Result<CallToolResult, ErrorData> = Err(ErrorData::internal_error("boom", None));
+
+    assert_eq!(
+        crate::mcp::failure_type(&Ok(incomplete)).as_deref(),
+        Some("incomplete")
+    );
+    assert_eq!(
+        crate::mcp::failure_type(&protocol).as_deref(),
+        Some("-32603")
+    );
+    assert_eq!(
+        crate::mcp::failure_type(&Ok(CallToolResult::structured(serde_json::json!({})))),
+        None
+    );
+}

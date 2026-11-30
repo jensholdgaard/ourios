@@ -927,14 +927,10 @@ async fn run_with(
 /// records never read as "nothing happened".
 #[tokio::test]
 async fn an_unreadable_tail_is_reported_beside_the_parquet_results() {
-    let bucket = tempfile::TempDir::new().expect("temp");
-    let store = Store::local(bucket.path()).expect("store");
-    publish(&store, &records("a", 0..3));
-    let tail = FakeTail {
+    let (_bucket, querier) = three_published(FakeTail {
         unavailable: true,
         ..FakeTail::default()
-    };
-    let querier = Querier::new(bucket.path()).with_tail(Arc::new(tail));
+    });
 
     let result = run(&querier, "true | count", None).await.expect("query");
 
@@ -946,14 +942,10 @@ async fn an_unreadable_tail_is_reported_beside_the_parquet_results() {
 /// reported the same way.
 #[tokio::test]
 async fn a_cut_too_old_past_the_restarts_is_reported() {
-    let bucket = tempfile::TempDir::new().expect("temp");
-    let store = Store::local(bucket.path()).expect("store");
-    publish(&store, &records("a", 0..3));
-    let tail = FakeTail {
+    let (_bucket, querier) = three_published(FakeTail {
         too_old: AtomicUsize::new(usize::MAX),
         ..FakeTail::default()
-    };
-    let querier = Querier::new(bucket.path()).with_tail(Arc::new(tail));
+    });
 
     let result = run(&querier, "true | count", None).await.expect("query");
 
@@ -965,14 +957,10 @@ async fn a_cut_too_old_past_the_restarts_is_reported() {
 /// naming the group, and returns no rows.
 #[tokio::test]
 async fn require_complete_fails_an_unreadable_tail() {
-    let bucket = tempfile::TempDir::new().expect("temp");
-    let store = Store::local(bucket.path()).expect("store");
-    publish(&store, &records("a", 0..3));
-    let tail = FakeTail {
+    let (_bucket, querier) = three_published(FakeTail {
         unavailable: true,
         ..FakeTail::default()
-    };
-    let querier = Querier::new(bucket.path()).with_tail(Arc::new(tail));
+    });
 
     let error = run_with(
         &querier,
@@ -1016,14 +1004,10 @@ async fn require_complete_answers_a_complete_query() {
 /// rest were complete.
 #[tokio::test]
 async fn cuts_that_cannot_be_read_fail_the_query() {
-    let bucket = tempfile::TempDir::new().expect("temp");
-    let store = Store::local(bucket.path()).expect("store");
-    publish(&store, &records("a", 0..3));
-    let tail = FakeTail {
+    let (_bucket, querier) = three_published(FakeTail {
         cuts_unavailable: Some(2),
         ..FakeTail::default()
-    };
-    let querier = Querier::new(bucket.path()).with_tail(Arc::new(tail));
+    });
 
     let error = run(&querier, "true | count", None)
         .await
@@ -1077,4 +1061,14 @@ async fn body_equality_matches_a_new_file_when_the_tail_read_fails() {
 
     assert_eq!(seqs(&result), [5]);
     assert_eq!(result.tail_unavailable, [GROUP]);
+}
+
+/// Tenant "a"'s records 0 to 2 published, and a querier over them reading
+/// `tail`; the bucket lives as long as the returned guard.
+fn three_published(tail: FakeTail) -> (tempfile::TempDir, Querier) {
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let store = Store::local(bucket.path()).expect("store");
+    publish(&store, &records("a", 0..3));
+    let querier = Querier::new(bucket.path()).with_tail(Arc::new(tail));
+    (bucket, querier)
 }

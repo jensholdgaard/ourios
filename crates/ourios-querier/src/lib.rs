@@ -925,11 +925,12 @@ impl Querier {
         // RFC 0065 §6.7's order: the tail's cuts, then the listing, then the
         // tail at or above those cuts. A tail that cannot be read leaves the
         // listing's results, naming every group whose tail went unread (B17).
-        let (cuts, mut unread) = match self.tail_cuts(scope.tenant).await {
-            Ok(cuts) => (cuts, Vec::new()),
-            Err(tail::Failure::Unavailable { groups }) => (None, groups),
+        // Cuts that cannot be read leave those groups unknown, so they fail.
+        let cuts = match self.tail_cuts(scope.tenant).await {
+            Ok(cuts) => cuts,
             Err(failure) => return Attempt::Done(Err(failure.into())),
         };
+        let mut unread = Vec::new();
         let urls = match file_set::resolve_data_urls(&self.backend, ctx, scope).await {
             Ok(urls) => urls,
             Err(e) => return Attempt::Done(Err(e)),
@@ -940,7 +941,9 @@ impl Querier {
             Err(tail::Failure::TooOld { .. }) if !last => return Attempt::Stale,
             Err(tail::Failure::TooOld { .. } | tail::Failure::Unavailable { .. }) => {
                 unread = tail::groups(cuts.as_ref());
-                (listed, None)
+                // An empty read, not none: the map is still acquired after
+                // the listing, so a file published since compiling matches.
+                (listed, Some(tail::TailRead::default()))
             }
             Err(tail::Failure::Query(e)) => return Attempt::Done(Err(e)),
         };

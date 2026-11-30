@@ -1223,9 +1223,13 @@ async fn run_logs_query(
     if !is_aggregation {
         apply_limit(&mut query.stages, DEFAULT_LIMIT, MAX_LIMIT);
     }
-    let options = visibility.map_or_else(QueryOptions::default, |v| {
-        QueryOptions::default().with_visibility(v)
-    });
+    // Until the response names an unread tail (RFC 0065 T4b), a query
+    // fails rather than answer without it.
+    let options = visibility
+        .map_or_else(QueryOptions::default, |v| {
+            QueryOptions::default().with_visibility(v)
+        })
+        .with_require_complete();
     let result = state
         .querier
         .run_query_with(

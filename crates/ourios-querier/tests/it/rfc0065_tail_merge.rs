@@ -80,6 +80,15 @@ struct FakeTail {
     late_audit: Option<(std::path::PathBuf, Vec<ourios_core::audit::AuditEvent>)>,
     cuts: AtomicUsize,
     reads: AtomicUsize,
+    /// Audited and published when the cuts are read: after the query
+    /// compiled, before its listing.
+    at_cuts: Option<(
+        std::path::PathBuf,
+        Vec<ourios_core::audit::AuditEvent>,
+        Vec<MinedRecord>,
+    )>,
+    /// The cuts fail, naming this group.
+    cuts_unavailable: Option<u32>,
 }
 
 impl FakeTail {
@@ -93,8 +102,17 @@ impl FakeTail {
 
 impl TailSource for FakeTail {
     fn cuts<'a>(&'a self, _: &'a TenantId) -> TailFuture<'a, Cuts> {
-        self.cuts.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async {
+        if self.cuts.fetch_add(1, Ordering::SeqCst) == 0
+            && let Some((bucket, events, recs)) = &self.at_cuts
+        {
+            crate::common::write_audit(bucket, events);
+            publish(&Store::local(bucket).expect("store"), recs);
+        }
+        let unavailable = self.cuts_unavailable;
+        Box::pin(async move {
+            if let Some(group) = unavailable {
+                return Err(TailError::Unavailable { group });
+            }
             Ok(Cuts(vec![GroupCut {
                 group: GROUP,
                 cut: 0,
@@ -991,4 +1009,72 @@ async fn require_complete_answers_a_complete_query() {
 
     assert_eq!(result.aggregate.expect("count")[0].count, 3);
     assert!(result.tail_unavailable.is_empty());
+}
+
+/// Cuts that cannot be read leave unknown which groups' tails go unread,
+/// so the query fails, naming the group, rather than answer as if the
+/// rest were complete.
+#[tokio::test]
+async fn cuts_that_cannot_be_read_fail_the_query() {
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let store = Store::local(bucket.path()).expect("store");
+    publish(&store, &records("a", 0..3));
+    let tail = FakeTail {
+        cuts_unavailable: Some(2),
+        ..FakeTail::default()
+    };
+    let querier = Querier::new(bucket.path()).with_tail(Arc::new(tail));
+
+    let error = run(&querier, "true | count", None)
+        .await
+        .expect_err("fails");
+
+    assert!(
+        matches!(error, QueryError::TailUnavailable { group: 2 }),
+        "{error:?}"
+    );
+}
+
+/// RFC 0065 §6.7 with B17: a file published after the query compiled,
+/// its template audited first, still matches `body ==` when the tail read
+/// then fails: the scan falls back to Parquet with the map acquired after
+/// the listing, as a read tail would have.
+#[tokio::test]
+async fn body_equality_matches_a_new_file_when_the_tail_read_fails() {
+    use ourios_core::audit::{AuditEvent, AuditPayload, TemplateChange, hash_triggering_line};
+
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let created = AuditEvent {
+        tenant_id: TenantId::new("a"),
+        timestamp: crate::common::at(TS0),
+        payload: AuditPayload::Template {
+            template_id: 8,
+            triggering_line_hash: hash_triggering_line(LOGGED_IN.as_bytes()),
+            triggering_line_sample: None,
+            change: TemplateChange::Created {
+                new_template: LOGGED_IN.to_owned(),
+            },
+        },
+    };
+    let tail = FakeTail {
+        at_cuts: Some((
+            bucket.path().to_path_buf(),
+            vec![created],
+            vec![logged_in(8, 5, "4711", "10.0.0.3")],
+        )),
+        unavailable: true,
+        ..FakeTail::default()
+    };
+    let querier = Querier::new(bucket.path()).with_tail(Arc::new(tail));
+
+    let result = run(
+        &querier,
+        r#"body == "user 4711 logged in from 10.0.0.3" | limit 10"#,
+        None,
+    )
+    .await
+    .expect("query");
+
+    assert_eq!(seqs(&result), [5]);
+    assert_eq!(result.tail_unavailable, [GROUP]);
 }

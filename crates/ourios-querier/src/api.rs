@@ -329,10 +329,12 @@ pub enum QueryError {
     /// §3.4 masking — a filter or aggregation on a content column). Names
     /// the column: it is configuration, not data.
     Forbidden { column: String },
-    /// A group the tenant is in has a tail that cannot be read (RFC 0065
-    /// §6.7). No longer returned: an unreadable tail is named in
-    /// [`QueryResult::tail_unavailable`], or with
-    /// [`QueryOptions::require_complete`] fails as [`Self::Incomplete`].
+    /// The cuts of a group the tenant is in cannot be read (RFC 0065 §6.7),
+    /// so which groups' tails would go unread is not known: the query fails
+    /// rather than answer as if the rest were complete. A tail that cannot
+    /// be read past its cuts is named in [`QueryResult::tail_unavailable`]
+    /// instead, or with [`QueryOptions::require_complete`] fails as
+    /// [`Self::Incomplete`].
     TailUnavailable { group: u32 },
     /// Part of the input could not be read and the caller required a
     /// complete answer (RFC 0065 B17): the groups whose tail, and the

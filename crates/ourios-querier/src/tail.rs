@@ -175,9 +175,9 @@ impl From<Failure> for QueryError {
                 tail_unavailable: vec![group],
                 parquet_unavailable: Vec::new(),
             },
-            Failure::Unavailable { groups } => Self::Incomplete {
-                tail_unavailable: groups,
-                parquet_unavailable: Vec::new(),
+            Failure::Unavailable { groups } => match groups.first() {
+                Some(&group) => Self::TailUnavailable { group },
+                None => Self::TailLayoutUnavailable,
             },
             Failure::Query(error) => error,
         }

@@ -6361,7 +6361,7 @@ Used by:
 - `primeorder` 0.14.0 — <https://github.com/RustCrypto/elliptic-curves>
 - `sec1` 0.8.1 — <https://github.com/RustCrypto/formats>
 - `sha2` 0.10.9 — <https://github.com/RustCrypto/hashes>
-- `sha2` 0.11.2 — <https://github.com/RustCrypto/hashes>
+- `sha2` 0.11.3 — <https://github.com/RustCrypto/hashes>
 - `signature` 3.0.0 — <https://github.com/RustCrypto/traits>
 - `spki` 0.8.1 — <https://github.com/RustCrypto/formats>
 - `wnaf` 0.14.1 — <https://github.com/RustCrypto/elliptic-curves>

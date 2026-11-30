@@ -1,15 +1,17 @@
 //! The querier's tail (RFC 0065 §6.7): the replicated WAL's tail reader as
-//! the querier's [`TailSource`].
+//! the querier's [`TailSource`], and, for a querier without one, the check
+//! that the store holds no replicated WAL (§3.8).
 
 use std::time::Duration;
 
 use ourios_core::tenant::TenantId;
+use ourios_ingester::replicated::layout::LAYOUT_KEY;
 use ourios_ingester::replicated::raft::tailing::READ_PATIENCE;
 use ourios_ingester::replicated::raft::transport::Peers;
 use ourios_ingester::replicated::tail_client::{self, TailFailure, TailReader};
-use ourios_parquet::Store;
+use ourios_parquet::{Store, StoreError};
 use ourios_querier::tail::{
-    Cuts, GroupCut, TailError, TailFuture, TailRead, TailSource, TailTemplate,
+    Cuts, GroupCut, NoTailCheck, TailError, TailFuture, TailRead, TailSource, TailTemplate,
 };
 use ourios_serving::tls::TlsSettings;
 
@@ -113,6 +115,63 @@ impl TailSource for ReplicatedTail {
     }
 }
 
+/// The check of a querier without `querier.tail`: its store holds no
+/// replicated WAL layout, read again before every query (RFC 0065 §3.8).
+#[derive(Debug)]
+pub struct NoReplicatedLayout(Store);
+
+impl NoReplicatedLayout {
+    #[must_use]
+    pub fn new(store: Store) -> Self {
+        Self(store)
+    }
+
+    /// The start's check.
+    ///
+    /// # Errors
+    ///
+    /// A store holding a replicated layout, naming the missing
+    /// `querier.tail`, or a layout read the store refuses or fails.
+    pub async fn at_start(&self) -> Result<(), String> {
+        match absent(self.0.get(LAYOUT_KEY).await) {
+            Ok(()) => Ok(()),
+            Err(Layout::Present) => Err(format!(
+                "the store holds a replicated WAL ({LAYOUT_KEY}), and querier.tail is not \
+                 set: without it, queries would miss acknowledged records not yet published \
+                 (RFC 0065 §3.8)"
+            )),
+            Err(Layout::Unreadable(e)) => Err(format!("querier: read {LAYOUT_KEY}: {e}")),
+        }
+    }
+}
+
+impl NoTailCheck for NoReplicatedLayout {
+    fn check(&self) -> TailFuture<'_, ()> {
+        Box::pin(async move {
+            absent(self.0.get(LAYOUT_KEY).await).map_err(|layout| match layout {
+                Layout::Present => TailError::NotConfigured,
+                Layout::Unreadable(_) => TailError::LayoutUnavailable,
+            })
+        })
+    }
+}
+
+/// Why a store's replicated layout is not absent.
+#[derive(Debug)]
+enum Layout {
+    Present,
+    /// The read failed, as a denied one does: never read as an absence.
+    Unreadable(StoreError),
+}
+
+fn absent(read: Result<Vec<u8>, StoreError>) -> Result<(), Layout> {
+    match read {
+        Ok(_) => Err(Layout::Present),
+        Err(e) if e.is_not_found() => Ok(()),
+        Err(e) => Err(Layout::Unreadable(e)),
+    }
+}
+
 /// The querier's error for a tail failure. It carries only the group, so
 /// no peer address or store detail reaches a client (H6).
 fn failure(failure: &TailFailure) -> TailError {
@@ -127,10 +186,12 @@ fn failure(failure: &TailFailure) -> TailError {
 
 #[cfg(test)]
 mod tests {
+    use ourios_ingester::replicated::layout::{LAYOUT_KEY, VotingLayout};
     use ourios_ingester::replicated::tail_client::TailFailure;
-    use ourios_querier::tail::TailError;
+    use ourios_parquet::{Store, StoreError};
+    use ourios_querier::tail::{NoTailCheck as _, TailError};
 
-    use super::failure;
+    use super::{Layout, NoReplicatedLayout, absent, failure};
 
     /// Each tail failure keeps its meaning: a cut below the tail restarts
     /// the read, a group that cannot be read names the group, and a layout
@@ -160,5 +221,41 @@ mod tests {
         for (from, to) in cases {
             assert_eq!(failure(&from), to);
         }
+    }
+
+    fn layout() -> Vec<u8> {
+        let groups = std::num::NonZeroU32::new(1).expect("one");
+        VotingLayout::new(["v1", "v2", "v3"], groups, 3)
+            .encode()
+            .expect("encode")
+    }
+
+    /// RFC 0065 §3.8: the check passes while the store holds no replicated
+    /// layout, and once one is written it fails the next query, with no
+    /// absence cached; the start is refused naming `querier.tail`.
+    #[tokio::test]
+    async fn the_check_sees_a_layout_written_after_it_passed() {
+        let store = Store::in_memory();
+        let check = NoReplicatedLayout::new(store.clone());
+        assert_eq!(check.check().await, Ok(()));
+        check
+            .at_start()
+            .await
+            .expect("no layout: the start goes on");
+
+        store.put(LAYOUT_KEY, layout()).await.expect("layout");
+
+        assert_eq!(check.check().await, Err(TailError::NotConfigured));
+        let refusal = check.at_start().await.expect_err("refused");
+        assert!(refusal.contains("querier.tail"), "{refusal}");
+    }
+
+    /// A layout read the store refuses or fails is an error, never an
+    /// absent layout.
+    #[test]
+    fn a_failed_layout_read_is_not_an_absence() {
+        let denied = StoreError::Config("access denied".to_owned());
+        assert!(matches!(absent(Err(denied)), Err(Layout::Unreadable(_))));
+        assert!(matches!(absent(Ok(Vec::new())), Err(Layout::Present)));
     }
 }

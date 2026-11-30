@@ -464,6 +464,7 @@ impl super::super::tail::TailTarget for Fixed {
             Ok(super::super::tail::TailPoint {
                 read: 1,
                 published: Vec::new(),
+                checkpoint: 0,
             })
         })
     }

@@ -318,6 +318,10 @@ pub enum QueryError {
     /// The replicated layout cannot be read, so no group's tail is known
     /// (RFC 0065 §3.8): the query fails rather than answer without it.
     TailLayoutUnavailable,
+    /// The store holds a replicated WAL, and this querier is not configured
+    /// to read its tail (RFC 0065 §3.8): the query fails rather than answer
+    /// without the acknowledged records not yet published.
+    TailNotConfigured,
 }
 
 impl std::fmt::Display for QueryError {
@@ -338,6 +342,11 @@ impl std::fmt::Display for QueryError {
             Self::TailLayoutUnavailable => {
                 write!(f, "the replicated layout cannot be read, so no tail can be")
             }
+            Self::TailNotConfigured => write!(
+                f,
+                "the store holds a replicated WAL, and this querier has no querier.tail \
+                 to read its tail"
+            ),
         }
     }
 }

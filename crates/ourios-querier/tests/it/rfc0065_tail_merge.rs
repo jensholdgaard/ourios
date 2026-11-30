@@ -11,7 +11,7 @@ use ourios_core::record::{IngestPosition, MinedRecord};
 use ourios_core::tenant::TenantId;
 use ourios_parquet::{DEFAULT_ZSTD_LEVEL, PartitionKey, PromotedAttributes, Store, Writer};
 use ourios_querier::tail::{
-    Cuts, GroupCut, TailError, TailFuture, TailRead, TailSource, TailTemplate,
+    Cuts, GroupCut, NoTailCheck, TailError, TailFuture, TailRead, TailSource, TailTemplate,
 };
 use ourios_querier::{LogBody, Querier, QueryError, QueryOptions, QueryResult, Visibility};
 
@@ -725,6 +725,93 @@ async fn an_unreadable_layout_fails_the_query() {
         .await
         .expect_err("fails");
 
+    assert!(
+        matches!(error, QueryError::TailLayoutUnavailable),
+        "{error:?}"
+    );
+}
+
+/// A store check for a querier with no tail, answering `answer` and
+/// counting its calls.
+#[derive(Debug)]
+struct StoreCheck {
+    answer: Result<(), TailError>,
+    calls: AtomicUsize,
+}
+
+impl StoreCheck {
+    fn answering(answer: Result<(), TailError>) -> Arc<Self> {
+        Arc::new(Self {
+            answer,
+            calls: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl NoTailCheck for StoreCheck {
+    fn check(&self) -> TailFuture<'_, ()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let answer = self.answer.clone();
+        Box::pin(async move { answer })
+    }
+}
+
+fn drift() -> ourios_querier::dsl::DriftQuery {
+    match ourios_querier::dsl::parse_statement("drift from -1h to now").expect("parse drift") {
+        ourios_querier::dsl::Statement::Drift(drift) => drift,
+        ourios_querier::dsl::Statement::Logs(_) => panic!("a drift statement"),
+    }
+}
+
+/// RFC 0065 §3.8: a querier without a tail checks before every query that
+/// the store holds no replicated WAL, caching no absence, and answers as
+/// before while it holds none.
+#[tokio::test]
+async fn a_querier_without_a_tail_checks_the_store_before_every_query() {
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let store = Store::local(bucket.path()).expect("store");
+    publish(&store, &records("a", 0..3));
+    let check = StoreCheck::answering(Ok(()));
+    let querier = Querier::new(bucket.path()).with_no_tail_check(check.clone());
+
+    for _ in 0..2 {
+        let result = run(&querier, "true | count", None).await.expect("query");
+        assert_eq!(result.aggregate.expect("count")[0].count, 3);
+    }
+    querier
+        .run_drift(&drift(), &TenantId::new("a"), NOW)
+        .await
+        .expect("drift");
+
+    assert_eq!(check.calls.load(Ordering::SeqCst), 3, "one check per query");
+}
+
+/// RFC 0065 §3.8: once the store holds a replicated WAL, a querier without
+/// a tail fails every query, drift included, rather than answer without
+/// the acknowledged records not yet published; a check the store cannot
+/// answer fails the query too.
+#[tokio::test]
+async fn a_querier_without_a_tail_fails_once_the_store_is_replicated() {
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let store = Store::local(bucket.path()).expect("store");
+    publish(&store, &records("a", 0..3));
+    let replicated = Querier::new(bucket.path())
+        .with_no_tail_check(StoreCheck::answering(Err(TailError::NotConfigured)));
+    let unreadable = Querier::new(bucket.path())
+        .with_no_tail_check(StoreCheck::answering(Err(TailError::LayoutUnavailable)));
+
+    let error = run(&replicated, "true | count", None)
+        .await
+        .expect_err("fails");
+    assert!(matches!(error, QueryError::TailNotConfigured), "{error:?}");
+    let error = replicated
+        .run_drift(&drift(), &TenantId::new("a"), NOW)
+        .await
+        .expect_err("drift fails");
+    assert!(matches!(error, QueryError::TailNotConfigured), "{error:?}");
+    let error = run(&unreadable, "true | count", None)
+        .await
+        .expect_err("fails");
     assert!(
         matches!(error, QueryError::TailLayoutUnavailable),
         "{error:?}"

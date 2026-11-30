@@ -112,6 +112,7 @@ async fn served(root: &Path, template_map_refresh: Option<Duration>) -> QuerierH
         default_window_nanos: 3600 * 1_000_000_000,
         promoted: ourios_parquet::PromotedAttributes::default(),
         template_map_refresh,
+        tail: None,
     })
     .await
     .expect("querier serves")

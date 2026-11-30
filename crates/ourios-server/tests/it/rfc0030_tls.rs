@@ -126,6 +126,7 @@ fn tls_querier(
         default_window_nanos: 3600 * 1_000_000_000,
         promoted: ourios_parquet::PromotedAttributes::default(),
         template_map_refresh: None,
+        tail: None,
     }
 }
 

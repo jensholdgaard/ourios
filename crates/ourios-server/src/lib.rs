@@ -19,4 +19,5 @@ pub mod auth;
 pub mod config;
 mod mcp;
 pub mod querier;
+pub mod tail_source;
 mod visibility;

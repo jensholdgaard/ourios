@@ -399,6 +399,18 @@ struct ScanAttempt<'a, F> {
     last: bool,
 }
 
+/// `result`, or with `required` the RFC 0065 B17 failure naming what it
+/// could not read.
+fn complete(result: QueryResult, required: bool) -> Result<QueryResult, QueryError> {
+    if required && !result.tail_unavailable.is_empty() {
+        return Err(QueryError::Incomplete {
+            tail_unavailable: result.tail_unavailable,
+            parquet_unavailable: Vec::new(),
+        });
+    }
+    Ok(result)
+}
+
 /// The scan filter for `plan`: as compiled, or with its `body ==` literals
 /// resolved against the registry a scan with a tail supplies (RFC 0065
 /// §6.7).
@@ -754,6 +766,7 @@ impl Querier {
         // closure. An aggregation query terminates in the grouped-count scan:
         // the map is the whole result, so the row cap and the count-scan
         // elision option have nothing to apply to.
+        let require_complete = options.require_complete;
         let terminal = match plan.aggregate.clone() {
             Some(aggregate) => Terminal::Aggregate(aggregate),
             None => Terminal::Rows {
@@ -766,8 +779,10 @@ impl Querier {
             body: needs_registry,
         };
         let window = Some(plan.window);
-        self.execute(tenant, window, terminal, compiled, plan_filter(plan))
-            .await
+        let result = self
+            .execute(tenant, window, terminal, compiled, plan_filter(plan))
+            .await?;
+        complete(result, require_complete)
     }
 
     /// Derive `tenant`'s template registry (RFC 0017 §3.2) — the
@@ -908,19 +923,29 @@ impl Querier {
     {
         let (scope, last) = (scan.scope, scan.last);
         // RFC 0065 §6.7's order: the tail's cuts, then the listing, then the
-        // tail at or above those cuts.
+        // tail at or above those cuts. A tail that cannot be read leaves the
+        // listing's results, naming every group whose tail went unread (B17).
+        // Cuts that cannot be read leave those groups unknown, so they fail.
         let cuts = match self.tail_cuts(scope.tenant).await {
             Ok(cuts) => cuts,
             Err(failure) => return Attempt::Done(Err(failure.into())),
         };
+        let mut unread = Vec::new();
         let urls = match file_set::resolve_data_urls(&self.backend, ctx, scope).await {
             Ok(urls) => urls,
             Err(e) => return Attempt::Done(Err(e)),
         };
+        let listed = urls.clone();
         let (urls, tail) = match self.read_tail(ctx, scope, cuts.as_ref(), urls).await {
             Ok(read) => read,
             Err(tail::Failure::TooOld { .. }) if !last => return Attempt::Stale,
-            Err(failure) => return Attempt::Done(Err(failure.into())),
+            Err(tail::Failure::TooOld { .. } | tail::Failure::Unavailable { .. }) => {
+                unread = tail::groups(cuts.as_ref());
+                // An empty read, not none: the map is still acquired after
+                // the listing, so a file published since compiling matches.
+                (listed, Some(tail::TailRead::default()))
+            }
+            Err(tail::Failure::Query(e)) => return Attempt::Done(Err(e)),
         };
         match self.scan_resolved(ctx, urls.clone(), tail, scan).await {
             Err(e @ QueryError::Storage { .. }) if !last => {
@@ -930,7 +955,10 @@ impl Querier {
                     Err(recheck) => Attempt::Done(Err(recheck)),
                 }
             }
-            outcome => Attempt::Done(outcome),
+            outcome => Attempt::Done(outcome.map(|mut result| {
+                result.tail_unavailable = unread;
+                result
+            })),
         }
     }
 
@@ -1052,10 +1080,9 @@ impl Querier {
                         ..collected.scan
                     },
                     records,
-                    aggregate: None,
                     materialize_bytes_read: collected.scan.bytes_read,
                     registry_bytes_read: collected.registry_bytes_read,
-                    bytes_fetched: 0,
+                    ..QueryResult::default()
                 });
             }
             early = Some(collected);
@@ -1090,10 +1117,9 @@ impl Querier {
                 ..stats
             },
             records,
-            aggregate: None,
             materialize_bytes_read: collected.scan.bytes_read,
             registry_bytes_read: collected.registry_bytes_read,
-            bytes_fetched: 0,
+            ..QueryResult::default()
         })
     }
 
@@ -1127,6 +1153,7 @@ impl Querier {
             materialize_bytes_read: 0,
             registry_bytes_read: 0,
             bytes_fetched: 0,
+            tail_unavailable: Vec::new(),
         })
     }
 

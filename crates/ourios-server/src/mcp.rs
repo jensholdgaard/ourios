@@ -474,9 +474,13 @@ impl OuriosMcp {
         // documented "maximum rendered rows" contract holds.
         let cap = args.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
         cap_rows_unless_aggregation(&mut query.stages, cap);
-        let options = visibility.map_or_else(ourios_querier::QueryOptions::default, |v| {
-            ourios_querier::QueryOptions::default().with_visibility(v)
-        });
+        // Until the result names an unread tail (RFC 0065 T4b), a query
+        // fails rather than answer without it.
+        let options = visibility
+            .map_or_else(ourios_querier::QueryOptions::default, |v| {
+                ourios_querier::QueryOptions::default().with_visibility(v)
+            })
+            .with_require_complete();
         let tenant = TenantId::new(tenant_arg);
         let started = std::time::Instant::now();
         let result = self

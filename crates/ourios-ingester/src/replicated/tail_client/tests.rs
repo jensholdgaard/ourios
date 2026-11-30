@@ -454,11 +454,50 @@ fn reads_dispatched_together_start_at_each_host_in_turn() {
     let hosts = ["t1", "t2", "t3"];
     let reader = reader(Store::in_memory(), &hosts.map(|id| (id, "127.0.0.1:1")));
 
-    let firsts: Vec<String> = (0..6).map(|_| reader.candidates(0).remove(0)).collect();
+    let firsts: Vec<String> = (0..6)
+        .map(|_| reader.next_peer(0, &[]).expect("a host"))
+        .collect();
 
     let (once, twice) = firsts.split_at(3);
     let mut seen = once.to_vec();
     seen.sort_unstable();
     assert_eq!(seen, hosts, "each host starts one of the first three reads");
     assert_eq!(once, twice, "then the same turn again");
+}
+
+/// #1438 under overlapping reads: batches of reads dispatched before any
+/// answers, the unreachable peer's reads falling back to the next host,
+/// across many demotion expiries. Every attempt, a fallback included,
+/// takes a turn from the one rotation, so the healthy hosts' shares stay
+/// within one read of each other.
+#[test]
+fn fallbacks_take_turns_from_the_one_rotation() {
+    let ids = ["u", "a", "b", "c"];
+    let reader = reader(Store::in_memory(), &ids.map(|id| (id, "127.0.0.1:1")));
+    let mut served = std::collections::BTreeMap::<String, usize>::new();
+    let rounds = 12 * usize::try_from(ABSENT_FOR_READS).expect("small");
+
+    for _ in 0..rounds {
+        let batch: Vec<String> = (0..8)
+            .map(|_| reader.next_peer(0, &[]).expect("a peer"))
+            .collect();
+        for first in batch {
+            let host = if first == "u" {
+                reader.lost(0, "u");
+                reader.next_peer(0, &["u".to_owned()]).expect("a host")
+            } else {
+                first
+            };
+            reader.found(0, &host);
+            *served.entry(host).or_default() += 1;
+        }
+    }
+
+    let shares: Vec<usize> = ["a", "b", "c"].iter().map(|h| served[*h]).collect();
+    let (fewest, most) = (shares.iter().min(), shares.iter().max());
+    assert!(
+        most.zip(fewest)
+            .is_some_and(|(most, fewest)| most - fewest <= 1),
+        "{shares:?}"
+    );
 }

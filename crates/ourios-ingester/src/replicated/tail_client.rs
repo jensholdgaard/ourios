@@ -81,9 +81,6 @@ struct Kept {
     groups: HashMap<u32, Rotation>,
 }
 
-/// A tail peer and its place in a group's rendezvous order.
-type Ranked<'a> = (usize, &'a str);
-
 /// One group's place in its rendezvous order, and the peers that answered
 /// they do not host it, each with the reads left before it is in turn again.
 #[derive(Default)]
@@ -165,7 +162,8 @@ impl TailReader {
             cut,
             window,
         };
-        for peer in self.candidates(cut.group) {
+        let mut tried = Vec::new();
+        while let Some(peer) = self.next_peer(cut.group, &tried) {
             match self.read_from(&peer, wanted).await {
                 Ok(tail) => {
                     self.found(cut.group, &peer);
@@ -180,6 +178,7 @@ impl TailReader {
                     reason = format!("{peer}: {why}");
                 }
             }
+            tried.push(peer);
         }
         Err(TailFailure::Unavailable {
             group: Some(cut.group),
@@ -226,47 +225,46 @@ impl TailReader {
         }
     }
 
-    /// The peers to ask for `group`, in its rendezvous order started after
-    /// the peer whose turn the latest read took, the peers asked last at the
-    /// end. The turn is taken here, as the read starts, so reads in flight
-    /// together start at different hosts; following a peer rather than a
-    /// count keeps the hosts' shares even while demotions come and go
+    /// The next peer a read of `group` asks, past those in `tried`: the
+    /// next hosting peer in the group's rendezvous order after the one whose
+    /// turn was taken last, which takes the turn; once every hosting peer
+    /// is tried, the peers asked last, in rendezvous order. Every attempt,
+    /// a fallback after a failure included, takes its turn from this one
+    /// rotation as it starts, so reads in flight together and reads that
+    /// fall back share the hosts evenly while demotions come and go
     /// (#1438).
-    fn candidates(&self, group: u32) -> Vec<String> {
+    fn next_peer(&self, group: u32, tried: &[String]) -> Option<String> {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         let rotation = kept.groups.entry(group).or_default();
-        rotation.absent.retain(|_, reads| {
-            *reads = reads.saturating_sub(1);
-            *reads > 0
-        });
+        if tried.is_empty() {
+            rotation.absent.retain(|_, reads| {
+                *reads = reads.saturating_sub(1);
+                *reads > 0
+            });
+        }
         let ranked = place(
             group,
             self.tail_peers.iter().map(String::as_str),
             self.tail_peers.len(),
         );
-        let served = rotation
+        let untried = |peer: &str| !tried.iter().any(|t| t == peer);
+        let start = rotation
             .last
             .as_deref()
-            .and_then(|last| ranked.iter().position(|peer| *peer == last));
-        let (mut hosting, demoted): (Vec<Ranked<'_>>, Vec<Ranked<'_>>) = ranked
-            .into_iter()
-            .enumerate()
-            .partition(|(_, peer)| !rotation.absent.contains_key(*peer));
-        if let Some(served) = served {
-            let start = hosting
-                .iter()
-                .position(|(rank, _)| *rank > served)
-                .unwrap_or(0);
-            hosting.rotate_left(start);
+            .and_then(|last| ranked.iter().position(|peer| *peer == last))
+            .map_or(0, |served| served + 1);
+        let hosting = ranked[start..]
+            .iter()
+            .chain(&ranked[..start])
+            .find(|peer| untried(peer) && !rotation.absent.contains_key(**peer));
+        if let Some(peer) = hosting {
+            rotation.last = Some((*peer).to_owned());
+            return Some((*peer).to_owned());
         }
-        if let Some((_, first)) = hosting.first() {
-            rotation.last = Some((*first).to_owned());
-        }
-        hosting
+        ranked
             .into_iter()
-            .chain(demoted)
-            .map(|(_, peer)| peer.to_owned())
-            .collect()
+            .find(|peer| untried(peer))
+            .map(str::to_owned)
     }
 
     fn found(&self, group: u32, peer: &str) {
@@ -275,27 +273,10 @@ impl TailReader {
         rotation.absent.remove(peer);
     }
 
-    /// `peer` is asked last for the group's next reads. A turn it held
-    /// passes to the next hosting peer, which this read asks instead, so
-    /// that peer is not given the next read as well.
     fn lost(&self, group: u32, peer: &str) {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         let rotation = kept.groups.entry(group).or_default();
         rotation.absent.insert(peer.to_owned(), ABSENT_FOR_READS);
-        if rotation.last.as_deref() != Some(peer) {
-            return;
-        }
-        let ranked = place(
-            group,
-            self.tail_peers.iter().map(String::as_str),
-            self.tail_peers.len(),
-        );
-        let after = ranked.iter().position(|p| *p == peer).map_or(0, |i| i + 1);
-        rotation.last = ranked[after..]
-            .iter()
-            .chain(&ranked[..after])
-            .find(|p| !rotation.absent.contains_key(**p))
-            .map(|p| (*p).to_owned());
     }
 
     /// The voting layout, read once and kept; `None` while the store holds

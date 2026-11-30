@@ -348,3 +348,44 @@ fn rfc0065_17_the_chart_renders_the_replicated_shape() {
         NodeRole::TailReplica
     ));
 }
+
+/// RFC 0065 §3.8: a querier configured with `querier.tail` builds its tail
+/// client at start, so a client certificate it cannot load refuses the
+/// start, naming the section, rather than failing every query later.
+#[tokio::test]
+async fn a_querier_tail_certificate_that_cannot_load_refuses_the_start() {
+    use ourios_server::config::wal::{Peer, QuerierTail};
+
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let missing = bucket.path().join("missing");
+    let config = ourios_server::querier::QuerierConfig {
+        http_addr: "127.0.0.1:0".parse().expect("addr"),
+        http_tls: None,
+        store: ourios_parquet::StoreConfig::Local(bucket.path().to_path_buf()),
+        mcp_enabled: false,
+        auth: ourios_serving::AuthResolver::static_only(None),
+        default_window_nanos: 3600 * 1_000_000_000,
+        promoted: ourios_parquet::PromotedAttributes::default(),
+        template_map_refresh: None,
+        tail: Some(QuerierTail {
+            tail_peers: vec![Peer {
+                id: "tail-0".to_owned(),
+                host: "tail-0.wal".to_owned(),
+                port: 4320,
+            }],
+            tls: ourios_serving::tls::TlsSettings {
+                cert_file: missing.join("querier.crt"),
+                key_file: missing.join("querier.key"),
+                client_ca_file: Some(missing.join("ca.crt")),
+                min_version: ourios_serving::tls::TlsMinVersion::V1_2,
+                reload_interval: None,
+            },
+        }),
+    };
+
+    let Err(error) = ourios_server::querier::serve(config).await else {
+        panic!("the start is refused");
+    };
+
+    assert!(error.contains("querier.tail.tls"), "{error}");
+}

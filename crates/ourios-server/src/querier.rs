@@ -105,6 +105,41 @@ pub struct QuerierConfig {
     /// The idle time between background template-map refresh passes
     /// (RFC 0060); `None` runs no refresh task.
     pub template_map_refresh: Option<Duration>,
+    /// The replicated WAL's tail pool and the querier's client
+    /// certificate (`querier.tail`, RFC 0065 §3.8); `None` reads no tail.
+    pub tail: Option<crate::config::wal::QuerierTail>,
+}
+
+/// The query engine `config` describes: its store, promoted attributes and,
+/// with `querier.tail`, the replicated WAL's tail.
+fn querier_from(config: &QuerierConfig) -> Result<Querier, String> {
+    // Pre-create the local store root (the read paths already treat a missing
+    // dir as empty, so this is not about query correctness): it surfaces a
+    // permission/creation problem at startup rather than later, and matches the
+    // receiver role's bootstrap. An S3 backend needs no such step.
+    if let StoreConfig::Local(root) = &config.store {
+        std::fs::create_dir_all(root)
+            .map_err(|e| format!("create store root {}: {e}", root.display()))?;
+    }
+    let querier = Querier::from_store_config(&config.store)
+        .map_err(|e| format!("build querier store: {e}"))?
+        .with_promoted_attributes(config.promoted.clone());
+    Ok(match &config.tail {
+        Some(tail) => querier.with_tail(Arc::new(replicated_tail(&config.store, tail)?)),
+        None => querier,
+    })
+}
+
+/// The tail reader `tail` configures, over `store`'s replicated layout.
+fn replicated_tail(
+    store: &StoreConfig,
+    tail: &crate::config::wal::QuerierTail,
+) -> Result<crate::tail_source::ReplicatedTail, String> {
+    let store = store
+        .open()
+        .map_err(|e| format!("querier.tail: open store: {e}"))?
+        .with_caller(ourios_parquet::Caller::Querier);
+    crate::tail_source::ReplicatedTail::new(store, tail)
 }
 
 /// A running querier role: the resolved bound address plus the handle to shut
@@ -449,17 +484,7 @@ fn router_from_querier(
 ///
 /// A `String` describing a store-root creation, bind, or `local_addr` failure.
 pub async fn serve(config: QuerierConfig) -> Result<QuerierHandle, String> {
-    // Pre-create the local store root (the read paths already treat a missing
-    // dir as empty, so this is not about query correctness): it surfaces a
-    // permission/creation problem at startup rather than later, and matches the
-    // receiver role's bootstrap. An S3 backend needs no such step.
-    if let StoreConfig::Local(root) = &config.store {
-        std::fs::create_dir_all(root)
-            .map_err(|e| format!("create store root {}: {e}", root.display()))?;
-    }
-    let querier = Querier::from_store_config(&config.store)
-        .map_err(|e| format!("build querier store: {e}"))?
-        .with_promoted_attributes(config.promoted.clone());
+    let querier = querier_from(&config)?;
 
     let listener = TcpListener::bind(config.http_addr)
         .await

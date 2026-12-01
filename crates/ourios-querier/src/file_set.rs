@@ -616,15 +616,22 @@ fn read_store_manifests(
     result.map(|()| read)
 }
 
-/// A listing's failure: [`QueryError::StoreUnavailable`] when the store
+/// A listing's failure: [`QueryError::StoreUnavailable`] when the backend
 /// gave no answer, [`QueryError::Storage`] when it refused the credentials
-/// or held no such object, which no outage explains (RFC 0065 §6.7). An
+/// or held no such object, or the failure was local (the bridge runtime,
+/// the configuration), which no outage explains (RFC 0065 §6.7). An
 /// outage shows first at the listing, which precedes every manifest read.
 fn store_failure(detail: String, e: &ourios_parquet::StoreError) -> QueryError {
-    if e.is_permission_denied() || e.is_not_found() {
-        QueryError::Storage { detail }
-    } else {
-        QueryError::StoreUnavailable { detail }
+    use datafusion::object_store::Error;
+    use ourios_parquet::StoreError;
+    match e {
+        StoreError::Backend(
+            Error::PermissionDenied { .. } | Error::Unauthenticated { .. } | Error::NotFound { .. },
+        ) => QueryError::Storage { detail },
+        StoreError::Backend(_) => QueryError::StoreUnavailable { detail },
+        // A local failure (the bridge runtime, the configuration), or one
+        // a later store adds: never an outage.
+        _ => QueryError::Storage { detail },
     }
 }
 
@@ -1748,5 +1755,41 @@ mod tests {
             (6..=8).contains(&counts.manifest_reads),
             "the GETs up to the failing sixth: {counts:?}",
         );
+    }
+
+    /// Only a backend that gave no answer is an outage (RFC 0065 §6.7): a
+    /// denial, a missing object, or a local bridge or configuration
+    /// failure is a storage error, never answered from the tail.
+    #[test]
+    fn only_an_unanswered_backend_call_is_an_outage() {
+        use ourios_parquet::StoreError;
+
+        let generic = || object_store::Error::Generic {
+            store: "s3",
+            source: "connection reset".into(),
+        };
+        let denied = object_store::Error::PermissionDenied {
+            path: String::new(),
+            source: "403".into(),
+        };
+        let missing = object_store::Error::NotFound {
+            path: String::new(),
+            source: "404".into(),
+        };
+        let cases = [
+            (StoreError::Backend(generic()), true),
+            (StoreError::Backend(denied), false),
+            (StoreError::Backend(missing), false),
+            (StoreError::Config("no bucket".to_owned()), false),
+            (StoreError::Runtime(std::io::Error::other("bridge")), false),
+        ];
+        for (error, outage) in cases {
+            let failure = super::store_failure(String::new(), &error);
+            assert_eq!(
+                matches!(failure, QueryError::StoreUnavailable { .. }),
+                outage,
+                "{error:?}"
+            );
+        }
     }
 }

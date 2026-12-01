@@ -296,3 +296,37 @@ async fn an_outage_during_the_relisting_keeps_the_tail_rows() {
     );
     assert_eq!(result.parquet_unavailable, ["data/tenant_id=a/", PUBLISHED]);
 }
+
+/// During an outage `body ==` resolves against the tail's definitions
+/// alone: a template only the tail holds matches the rows it renders, and
+/// a line no row renders matches none (RFC 0065 §6.7).
+#[tokio::test]
+async fn during_an_outage_body_equality_resolves_against_the_tails_templates() {
+    for (line, expected) in [
+        ("user 11 logged in from 10.0.0.1", 1),
+        ("user 99 logged in from 10.0.0.1", 0),
+    ] {
+        let tail = Arc::new(Tail::default());
+        let (_bucket, querier, switch) =
+            outage(Tailing::Read(Arc::clone(&tail) as Arc<dyn TailSource>));
+        *tail
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(switch);
+
+        let result = run(
+            &querier,
+            &format!(r#"body == "{line}" | count"#),
+            QueryOptions::default(),
+        )
+        .await
+        .expect("a partial answer");
+
+        assert_eq!(
+            result.aggregate.expect("count")[0].count,
+            expected,
+            "{line}"
+        );
+        assert_eq!(result.parquet_unavailable, ["data/tenant_id=a/", PUBLISHED]);
+    }
+}

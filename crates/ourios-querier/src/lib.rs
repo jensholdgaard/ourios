@@ -108,6 +108,8 @@ mod file_set;
 #[doc(hidden)]
 pub mod fuzzing;
 mod listed_sizes;
+#[cfg(test)]
+mod outage_tests;
 mod overlap;
 #[cfg(test)]
 mod stale_resolution_tests;
@@ -397,15 +399,17 @@ struct ScanAttempt<'a, F> {
     build_filter: &'a F,
     /// The last attempt returns its error rather than retrying.
     last: bool,
+    /// The store could not list the files (RFC 0065 §6.7): the tail answers.
+    outage: bool,
 }
 
 /// `result`, or with `required` the RFC 0065 B17 failure naming what it
 /// could not read.
 fn complete(result: QueryResult, required: bool) -> Result<QueryResult, QueryError> {
-    if required && !result.tail_unavailable.is_empty() {
+    if required && !result.is_complete() {
         return Err(QueryError::Incomplete {
             tail_unavailable: result.tail_unavailable,
-            parquet_unavailable: Vec::new(),
+            parquet_unavailable: result.parquet_unavailable,
         });
     }
     Ok(result)
@@ -472,6 +476,9 @@ struct CompiledMap {
 struct Rendering {
     acquired: Option<map_flight::MapAcquisition>,
     templates: Vec<tail::TailTemplate>,
+    /// The store cannot be read (RFC 0065 §6.7): every row is a tail row,
+    /// rendered from the tail's definitions without the stored map.
+    outage: bool,
 }
 
 impl Rendering {
@@ -479,6 +486,7 @@ impl Rendering {
         Self {
             acquired: self.acquired.take(),
             templates: std::mem::take(&mut self.templates),
+            outage: self.outage,
         }
     }
 }
@@ -895,6 +903,7 @@ impl Querier {
                 body: compiled.body,
                 build_filter: &build_filter,
                 last: attempt == SCAN_ATTEMPTS,
+                outage: false,
             };
             match self.attempt_scan(&ctx, scan).await {
                 Attempt::Done(outcome) => {
@@ -914,7 +923,7 @@ impl Querier {
     /// it was resolved; an error that persists is returned by the last
     /// attempt. (A file that vanishes during the local resolution itself is
     /// re-listed inside it, see `file_set::resolve_local_urls`.)
-    async fn attempt_scan<F>(&self, ctx: &SessionContext, scan: ScanAttempt<'_, F>) -> Attempt
+    async fn attempt_scan<F>(&self, ctx: &SessionContext, mut scan: ScanAttempt<'_, F>) -> Attempt
     where
         F: Fn(
             datafusion::dataframe::DataFrame,
@@ -931,12 +940,13 @@ impl Querier {
             Err(failure) => return Attempt::Done(Err(failure.into())),
         };
         let mut unread = Vec::new();
-        let urls = match file_set::resolve_data_urls(&self.backend, ctx, scope).await {
-            Ok(urls) => urls,
+        let listing = match self.listing(ctx, scope).await {
+            Ok(listing) => listing,
             Err(e) => return Attempt::Done(Err(e)),
         };
-        let listed = urls.clone();
-        let (urls, tail) = match self.read_tail(ctx, scope, cuts.as_ref(), urls).await {
+        scan.outage = listing.is_none();
+        let listed = listing.clone().unwrap_or_default();
+        let (urls, tail) = match self.read_tail(ctx, scope, cuts.as_ref(), listing).await {
             Ok(read) => read,
             Err(tail::Failure::TooOld { .. }) if !last => return Attempt::Stale,
             Err(tail::Failure::TooOld { .. } | tail::Failure::Unavailable { .. }) => {
@@ -947,6 +957,7 @@ impl Querier {
             }
             Err(tail::Failure::Query(e)) => return Attempt::Done(Err(e)),
         };
+        let parquet_unread = tail::unreachable_parquet(scan.outage, scope.prefix, tail.as_ref());
         match self.scan_resolved(ctx, urls.clone(), tail, scan).await {
             Err(e @ QueryError::Storage { .. }) if !last => {
                 match self.file_set_moved(ctx, scope, &urls).await {
@@ -957,8 +968,24 @@ impl Querier {
             }
             outcome => Attempt::Done(outcome.map(|mut result| {
                 result.tail_unavailable = unread;
+                result.parquet_unavailable = parquet_unread;
                 result
             })),
+        }
+    }
+
+    /// The live files of `scope`, or `None` when the store cannot list them
+    /// and a tail answers instead (RFC 0065 §6.7): the Parquet is then named
+    /// as unavailable (B17).
+    async fn listing(
+        &self,
+        ctx: &SessionContext,
+        scope: file_set::DataScope<'_>,
+    ) -> Result<Option<Vec<ListingTableUrl>>, QueryError> {
+        match file_set::resolve_data_urls(&self.backend, ctx, scope).await {
+            Ok(urls) => Ok(Some(urls)),
+            Err(QueryError::Storage { .. }) if self.reads_tail() => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -1000,6 +1027,7 @@ impl Querier {
             acquired,
             body,
             build_filter,
+            outage,
             ..
         } = scan;
         let tenant = scope.tenant;
@@ -1011,7 +1039,7 @@ impl Querier {
             return Ok(empty_result(terminal.aggregate()));
         }
         let (rendering, registry) = self
-            .after_tail_read(ctx, tenant, tail.as_ref(), (acquired, body))
+            .after_tail_read(ctx, tenant, tail.as_ref(), (acquired, body, outage))
             .await?;
         let files_opened = urls.len() as u64;
         let inputs = self.scan_inputs(ctx, urls, tail_rows, tenant).await?;
@@ -1148,12 +1176,8 @@ impl Querier {
                 rows_excluded: decoded.excluded,
                 ..scan
             },
-            records: Vec::new(),
             aggregate: Some(decoded.groups),
-            materialize_bytes_read: 0,
-            registry_bytes_read: 0,
-            bytes_fetched: 0,
-            tail_unavailable: Vec::new(),
+            ..QueryResult::default()
         })
     }
 
@@ -1177,6 +1201,7 @@ impl Querier {
         let Rendering {
             acquired,
             templates,
+            outage,
         } = rendering;
         // Filter pushdown ("late materialization", off by default in
         // DataFusion 54): the scan evaluates the predicate during Parquet
@@ -1247,10 +1272,20 @@ impl Querier {
                 });
             }
         }
-        let acquired = self.rendering_map(tenant, acquired, counter).await?;
+        // During an outage the stored map cannot be read, and the tail sent
+        // the definition of every template its rows use (RFC 0065 §6.7).
+        let (map, registry_bytes_read) = if outage {
+            (None, 0)
+        } else {
+            let acquired = self.rendering_map(tenant, acquired, counter).await?;
+            let bytes = acquired.bytes;
+            (Some(acquired.map), bytes)
+        };
+        let empty = TemplateRegistry::new();
+        let registry = map.as_ref().map_or(&empty, |map| map.registry());
         // The batch constructor memoises per-(id, version) work — one lookup
         // + one formatted string per distinct template, not per row.
-        let mut records = rendered(mined, acquired.map.registry(), &templates);
+        let mut records = rendered(mined, registry, &templates);
         let undecodable_cells = decoded.settle(&mut records);
         Ok(CollectedRecords {
             records,
@@ -1258,7 +1293,7 @@ impl Querier {
                 undecodable_cells,
                 ..scan
             },
-            registry_bytes_read: acquired.bytes,
+            registry_bytes_read,
         })
     }
 

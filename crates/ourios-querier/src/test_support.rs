@@ -366,3 +366,100 @@ pub(crate) fn after_local_listing(tenant_dir: &std::path::Path) {
         hook();
     }
 }
+
+/// A store that can go down: while it is, every call fails as an
+/// unreachable store's would (RFC 0065 §6.7's outage).
+#[derive(Clone)]
+pub(crate) struct OutageStore {
+    inner: Arc<dyn ObjectStore>,
+    down: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl OutageStore {
+    /// `inner` behind a switch, and the switch: `true` takes it down.
+    pub(crate) fn new(inner: Arc<dyn ObjectStore>) -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+        let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let store = Self {
+            inner,
+            down: Arc::clone(&down),
+        };
+        (store, down)
+    }
+
+    fn up(&self) -> Result<()> {
+        if self.down.load(Ordering::SeqCst) {
+            Err(object_store::Error::Generic {
+                store: "outage",
+                source: "the object store is unreachable".into(),
+            })
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl fmt::Debug for OutageStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "OutageStore({})", self.inner)
+    }
+}
+
+impl fmt::Display for OutageStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "OutageStore({})", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for OutageStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        self.up()?;
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.up()?;
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.up()?;
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        match self.up() {
+            Ok(()) => self.inner.delete_stream(locations),
+            Err(e) => futures::stream::once(async move { Err(e) }).boxed(),
+        }
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        match self.up() {
+            Ok(()) => self.inner.list(prefix),
+            Err(e) => futures::stream::once(async move { Err(e) }).boxed(),
+        }
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.up()?;
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.up()?;
+        self.inner.copy_opts(from, to, options).await
+    }
+}

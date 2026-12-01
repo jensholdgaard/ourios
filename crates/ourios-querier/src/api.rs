@@ -231,6 +231,11 @@ pub struct QueryResult {
     /// sorted. The result holds their records already in Parquet, not those
     /// still only in the tail. Empty when every tail was read.
     pub tail_unavailable: Vec<u32>,
+    /// RFC 0065 B17: what of the object store could not be read, sorted: a
+    /// partition prefix (ending in `/`) the store could not list, and the
+    /// keys of files published above the tail's cut. The result holds the
+    /// tail's records only. Empty when the store answered.
+    pub parquet_unavailable: Vec<String>,
     /// **Template-map acquisition bytes** (RFC 0033 §3.6, amending the
     /// pre-0033 audit-stream-only meaning): the total bytes fetched to
     /// obtain the body-rendering capability behind the returned `records`,
@@ -260,6 +265,16 @@ pub struct QueryResult {
     /// for a query that joined it, so summing it over queries counts each
     /// fetch once.
     pub bytes_fetched: u64,
+}
+
+impl QueryResult {
+    /// Whether every input was read: no tail named in
+    /// [`Self::tail_unavailable`], no object in [`Self::parquet_unavailable`]
+    /// (RFC 0065 B17).
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.tail_unavailable.is_empty() && self.parquet_unavailable.is_empty()
+    }
 }
 
 impl QueryResult {

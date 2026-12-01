@@ -941,6 +941,10 @@ pub(crate) struct LogQueryResponse {
     /// every tail was read.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tail_unavailable: Vec<TailGroupDto>,
+    /// RFC 0065 B17: the object keys and partition prefixes the store could
+    /// not serve during an outage; omitted when it answered.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    parquet_unavailable: Vec<ObjectKeyDto>,
 }
 
 /// One entry of RFC 0065's `tail_unavailable`.
@@ -1034,6 +1038,11 @@ impl From<&QueryResult> for LogQueryResponse {
                 .tail_unavailable
                 .iter()
                 .map(|&group| TailGroupDto { group })
+                .collect(),
+            parquet_unavailable: r
+                .parquet_unavailable
+                .iter()
+                .map(|key| ObjectKeyDto { key: key.clone() })
                 .collect(),
         }
     }

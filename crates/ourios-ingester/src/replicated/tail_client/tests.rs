@@ -77,6 +77,7 @@ impl TailTarget for Fake {
             Answer::Hosts => Ok(TailPoint {
                 read: 42,
                 published: vec![format!("data/{}/published.parquet", query.tenant)],
+                checkpoint: 0,
             }),
             Answer::NotHosted => Err(Refusal::NotHosted),
             Answer::TooOld => Err(Refusal::TooOld { oldest: 99 }),

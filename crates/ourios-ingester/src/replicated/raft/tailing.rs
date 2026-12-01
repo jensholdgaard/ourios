@@ -71,13 +71,14 @@ impl TailTarget for TailReads {
             let read = read_point_of(&tailed, &peers, query.group, patience)
                 .await
                 .map_err(|e| Refusal::Unavailable(e.to_string()))?;
-            tailed
-                .read_kept(|kept| servable(kept, query.from))
+            let checkpoint = tailed
+                .read_kept(|kept| checkpoint_of(kept, query.from))
                 .ok_or_else(stopped)??;
             // Published keys come with the published entries that name them.
             Ok(TailPoint {
                 read,
                 published: Vec::new(),
+                checkpoint,
             })
         })
     }
@@ -237,6 +238,12 @@ fn templates_of(
             })
         })
         .collect()
+}
+
+/// The cut of the last checkpoint `kept` applied, once it can serve a
+/// reader holding `from`.
+pub(super) fn checkpoint_of(kept: &Kept, from: u64) -> Result<u64, Refusal> {
+    servable(kept, from).map(|()| kept.cut())
 }
 
 /// Why `kept` cannot serve a reader holding the checkpoint cut `from`:

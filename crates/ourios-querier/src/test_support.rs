@@ -367,33 +367,52 @@ pub(crate) fn after_local_listing(tenant_dir: &std::path::Path) {
     }
 }
 
-/// A store that can go down: while it is, every call fails as an
-/// unreachable store's would (RFC 0065 §6.7's outage).
+/// How an [`OutageStore`] answers: up, unreachable, or refusing the
+/// credentials.
+#[derive(Clone)]
+pub(crate) struct Switch(Arc<std::sync::atomic::AtomicU8>);
+
+impl Switch {
+    /// Every call fails as an unreachable store's would (RFC 0065 §6.7).
+    pub(crate) fn down(&self) {
+        self.0.store(1, Ordering::SeqCst);
+    }
+
+    /// Every call fails as one the store refuses the credentials for.
+    pub(crate) fn deny(&self) {
+        self.0.store(2, Ordering::SeqCst);
+    }
+}
+
+/// A store that can go down, or deny every call, behind a [`Switch`].
 #[derive(Clone)]
 pub(crate) struct OutageStore {
     inner: Arc<dyn ObjectStore>,
-    down: Arc<std::sync::atomic::AtomicBool>,
+    switch: Switch,
 }
 
 impl OutageStore {
-    /// `inner` behind a switch, and the switch: `true` takes it down.
-    pub(crate) fn new(inner: Arc<dyn ObjectStore>) -> (Self, Arc<std::sync::atomic::AtomicBool>) {
-        let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    /// `inner` behind a switch, and the switch.
+    pub(crate) fn new(inner: Arc<dyn ObjectStore>) -> (Self, Switch) {
+        let switch = Switch(Arc::new(std::sync::atomic::AtomicU8::new(0)));
         let store = Self {
             inner,
-            down: Arc::clone(&down),
+            switch: switch.clone(),
         };
-        (store, down)
+        (store, switch)
     }
 
     fn up(&self) -> Result<()> {
-        if self.down.load(Ordering::SeqCst) {
-            Err(object_store::Error::Generic {
+        match self.switch.0.load(Ordering::SeqCst) {
+            0 => Ok(()),
+            1 => Err(object_store::Error::Generic {
                 store: "outage",
                 source: "the object store is unreachable".into(),
-            })
-        } else {
-            Ok(())
+            }),
+            _ => Err(object_store::Error::PermissionDenied {
+                path: String::new(),
+                source: "the store refused the credentials".into(),
+            }),
         }
     }
 }

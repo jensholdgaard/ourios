@@ -455,7 +455,7 @@ fn derive_reason(outcome: CacheOutcome) -> Option<&'static str> {
 /// query surface reports for the same [`QueryError`].
 pub(crate) fn error_type(error: &QueryError) -> &'static str {
     match error {
-        QueryError::Storage { .. } => "storage",
+        QueryError::Storage { .. } | QueryError::StoreUnavailable { .. } => "storage",
         QueryError::TenantRequired => "tenant_required",
         QueryError::InvalidQuery { .. } => "invalid_query",
         QueryError::Forbidden { .. } => "permission_denied",

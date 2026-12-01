@@ -4,7 +4,6 @@
 //! fails naming it.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use ourios_core::alias::AliasMap;
 use ourios_core::audit::ParamType;
@@ -13,7 +12,7 @@ use ourios_core::tenant::TenantId;
 use ourios_parquet::{DEFAULT_ZSTD_LEVEL, PartitionKey, PromotedAttributes, Store, Writer};
 
 use crate::tail::{Cuts, GroupCut, TailFuture, TailRead, TailSource, TailTemplate, Tailing};
-use crate::test_support::OutageStore;
+use crate::test_support::{OutageStore, Switch};
 use crate::{Backend, LogBody, Querier, QueryError, QueryOptions, QueryResult};
 
 /// 2026-04-02T10:58:00 UTC.
@@ -67,9 +66,16 @@ fn logged_in(seq: u64) -> MinedRecord {
 }
 
 /// A tail serving rows 10 to 12 and naming one file published above its
-/// cut, with the definition of their template.
-#[derive(Debug)]
-struct Tail;
+/// cut, with the definition of their template; with a switch, it takes the
+/// store down as it reads, after the listing.
+#[derive(Debug, Default)]
+struct Tail(std::sync::Mutex<Option<Switch>>);
+
+impl std::fmt::Debug for Switch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Switch")
+    }
+}
 
 impl TailSource for Tail {
     fn cuts<'a>(&'a self, _: &'a TenantId) -> TailFuture<'a, Cuts> {
@@ -82,6 +88,14 @@ impl TailSource for Tail {
         _: &'a Cuts,
         _: Option<(u64, u64)>,
     ) -> TailFuture<'a, TailRead> {
+        if let Some(switch) = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            switch.down();
+        }
         Box::pin(async {
             let rows: Vec<_> = (10..13).map(logged_in).collect();
             Ok(TailRead {
@@ -99,7 +113,7 @@ impl TailSource for Tail {
 
 /// Rows 0 to 2 published, and a querier over the store behind an outage
 /// switch, reading `tail`; the bucket lives as long as the guard.
-fn outage(tail: Tailing) -> (tempfile::TempDir, Querier, Arc<AtomicBool>) {
+fn outage(tail: Tailing) -> (tempfile::TempDir, Querier, Switch) {
     let bucket = tempfile::TempDir::new().expect("temp");
     let local = Store::local(bucket.path()).expect("store");
     let published: Vec<_> = (0..3).map(logged_in).collect();
@@ -151,12 +165,12 @@ async fn run(
 /// are named, so nothing is silently missing.
 #[tokio::test]
 async fn during_an_outage_the_tail_answers_and_the_parquet_is_named() {
-    let (_bucket, querier, down) = outage(Tailing::Read(Arc::new(Tail)));
+    let (_bucket, querier, down) = outage(Tailing::Read(Arc::new(Tail::default())));
     let up = run(&querier, "true | count", QueryOptions::default())
         .await
         .expect("before the outage");
     assert_eq!(up.aggregate.expect("count")[0].count, 6);
-    down.store(true, Ordering::SeqCst);
+    down.down();
 
     let result = run(&querier, "true | count", QueryOptions::default())
         .await
@@ -175,8 +189,8 @@ async fn during_an_outage_the_tail_answers_and_the_parquet_is_named() {
 /// render from the definitions the tail sends with them (§6.7).
 #[tokio::test]
 async fn during_an_outage_tail_rows_render_from_the_tails_templates() {
-    let (_bucket, querier, down) = outage(Tailing::Read(Arc::new(Tail)));
-    down.store(true, Ordering::SeqCst);
+    let (_bucket, querier, down) = outage(Tailing::Read(Arc::new(Tail::default())));
+    down.down();
 
     let result = run(&querier, "true | limit 10", QueryOptions::default())
         .await
@@ -205,8 +219,8 @@ async fn during_an_outage_tail_rows_render_from_the_tails_templates() {
 /// it could not read.
 #[tokio::test]
 async fn require_complete_fails_an_outage_naming_the_parquet() {
-    let (_bucket, querier, down) = outage(Tailing::Read(Arc::new(Tail)));
-    down.store(true, Ordering::SeqCst);
+    let (_bucket, querier, down) = outage(Tailing::Read(Arc::new(Tail::default())));
+    down.down();
 
     let error = run(
         &querier,
@@ -232,11 +246,53 @@ async fn require_complete_fails_an_outage_naming_the_parquet() {
 #[tokio::test]
 async fn without_a_tail_an_outage_fails_the_query() {
     let (_bucket, querier, down) = outage(Tailing::Off);
-    down.store(true, Ordering::SeqCst);
+    down.down();
+
+    let error = run(&querier, "true | count", QueryOptions::default())
+        .await
+        .expect_err("fails");
+
+    assert!(
+        matches!(error, QueryError::StoreUnavailable { .. }),
+        "{error:?}"
+    );
+}
+
+/// A listing the store refuses is a configuration error, never an outage:
+/// it fails the query rather than answer from the tail alone.
+#[tokio::test]
+async fn a_denied_listing_is_not_an_outage() {
+    let (_bucket, querier, switch) = outage(Tailing::Read(Arc::new(Tail::default())));
+    switch.deny();
 
     let error = run(&querier, "true | count", QueryOptions::default())
         .await
         .expect_err("fails");
 
     assert!(matches!(error, QueryError::Storage { .. }), "{error:?}");
+}
+
+/// The store going down after the listing, before the files published
+/// since are listed again, still leaves the tail to answer, the Parquet
+/// named as unavailable.
+#[tokio::test]
+async fn an_outage_during_the_relisting_keeps_the_tail_rows() {
+    let tail = Arc::new(Tail::default());
+    let (_bucket, querier, switch) =
+        outage(Tailing::Read(Arc::clone(&tail) as Arc<dyn TailSource>));
+    *tail
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(switch);
+
+    let result = run(&querier, "true | count", QueryOptions::default())
+        .await
+        .expect("a partial answer");
+
+    assert_eq!(
+        result.aggregate.expect("count")[0].count,
+        3,
+        "the tail's rows"
+    );
+    assert_eq!(result.parquet_unavailable, ["data/tenant_id=a/", PUBLISHED]);
 }

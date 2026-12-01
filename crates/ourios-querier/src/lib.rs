@@ -944,8 +944,7 @@ impl Querier {
             Ok(listing) => listing,
             Err(e) => return Attempt::Done(Err(e)),
         };
-        scan.outage = listing.is_none();
-        let listed = listing.clone().unwrap_or_default();
+        let listed = listing.clone();
         let (urls, tail) = match self.read_tail(ctx, scope, cuts.as_ref(), listing).await {
             Ok(read) => read,
             Err(tail::Failure::TooOld { .. }) if !last => return Attempt::Stale,
@@ -957,6 +956,9 @@ impl Querier {
             }
             Err(tail::Failure::Query(e)) => return Attempt::Done(Err(e)),
         };
+        // No listing, first or again: the store cannot be reached (§6.7).
+        scan.outage = urls.is_none();
+        let urls = urls.unwrap_or_default();
         let parquet_unread = tail::unreachable_parquet(scan.outage, scope.prefix, tail.as_ref());
         match self.scan_resolved(ctx, urls.clone(), tail, scan).await {
             Err(e @ QueryError::Storage { .. }) if !last => {
@@ -984,7 +986,7 @@ impl Querier {
     ) -> Result<Option<Vec<ListingTableUrl>>, QueryError> {
         match file_set::resolve_data_urls(&self.backend, ctx, scope).await {
             Ok(urls) => Ok(Some(urls)),
-            Err(QueryError::Storage { .. }) if self.reads_tail() => Ok(None),
+            Err(QueryError::StoreUnavailable { .. }) if self.reads_tail() => Ok(None),
             Err(e) => Err(e),
         }
     }

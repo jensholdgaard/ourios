@@ -340,6 +340,11 @@ pub enum QueryError {
     /// implementation specifics the public surface must not expose
     /// (hazard §4.6 / RFC0007.3).
     Storage { detail: String },
+    /// The object store could not be reached: neither a denial nor a
+    /// missing object, but a call that did not get an answer. A querier
+    /// with a tail answers from it instead (RFC 0065 §6.7); otherwise this
+    /// reads to a client exactly as [`Self::Storage`] does.
+    StoreUnavailable { detail: String },
     /// The query reads a column the principal may not read (RFC 0047
     /// §3.4 masking — a filter or aggregation on a content column). Names
     /// the column: it is configuration, not data.
@@ -375,7 +380,9 @@ impl std::fmt::Display for QueryError {
             // No `detail` here on purpose: the underlying engine
             // message would leak `DataFusion`/SQL specifics (§4.6).
             // The detail is preserved on the variant for `Debug`.
-            Self::Storage { .. } => write!(f, "failed to read storage"),
+            Self::Storage { .. } | Self::StoreUnavailable { .. } => {
+                write!(f, "failed to read storage")
+            }
             Self::Forbidden { column } => {
                 write!(f, "column `{column}` is not readable by this principal")
             }

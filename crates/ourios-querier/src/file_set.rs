@@ -423,9 +423,7 @@ fn list_recursive(
     counts.list_requests += 1;
     let keys = store
         .list_with_sizes_blocking(Some(prefix))
-        .map_err(|e| QueryError::Storage {
-            detail: format!("list data prefix {prefix}: {e}"),
-        })?;
+        .map_err(|e| store_failure(format!("list data prefix {prefix}: {e}"), &e))?;
     counts.listed_objects += keys.len();
     Ok(keys)
 }
@@ -466,12 +464,9 @@ fn window_listing(
     let mut pending = vec![(prefix.to_owned(), HiveLevel::Year)];
     while let Some((dir, level)) = pending.pop() {
         counts.list_requests += 1;
-        let listing =
-            store
-                .list_delimited_blocking(Some(&dir))
-                .map_err(|e| QueryError::Storage {
-                    detail: format!("list data prefix {dir}: {e}"),
-                })?;
+        let listing = store
+            .list_delimited_blocking(Some(&dir))
+            .map_err(|e| store_failure(format!("list data prefix {dir}: {e}"), &e))?;
         counts.listed_objects += listing.objects.len();
         keys.extend(listing.objects);
         for child in listing.common_prefixes {
@@ -619,6 +614,18 @@ fn read_store_manifests(
     // to the failure, not those detached workers' late ones.
     tally.counts.manifest_reads += gets.load(Ordering::Relaxed);
     result.map(|()| read)
+}
+
+/// A listing's failure: [`QueryError::StoreUnavailable`] when the store
+/// gave no answer, [`QueryError::Storage`] when it refused the credentials
+/// or held no such object, which no outage explains (RFC 0065 §6.7). An
+/// outage shows first at the listing, which precedes every manifest read.
+fn store_failure(detail: String, e: &ourios_parquet::StoreError) -> QueryError {
+    if e.is_permission_denied() || e.is_not_found() {
+        QueryError::Storage { detail }
+    } else {
+        QueryError::StoreUnavailable { detail }
+    }
 }
 
 fn manifest_error(key: &str, e: &ManifestError) -> QueryError {

@@ -733,7 +733,7 @@ pub(crate) fn query_error_type(error: &ourios_querier::QueryError) -> &'static s
     match error {
         QueryError::TenantRequired => "tenant_required",
         QueryError::InvalidQuery { .. } => "invalid_query",
-        QueryError::Storage { .. } => "storage",
+        QueryError::Storage { .. } | QueryError::StoreUnavailable { .. } => "storage",
         QueryError::Forbidden { .. } => "permission_denied",
         // RFC 0065 B17: part of the input unread, completeness required.
         QueryError::Incomplete { .. } => "incomplete",
@@ -1509,7 +1509,8 @@ fn query_error_response(error: &ourios_querier::QueryError) -> Response {
 /// debug but `error.type`.
 fn log_server_exception(error: &ourios_querier::QueryError) {
     let message = match error {
-        ourios_querier::QueryError::Storage { detail } => detail.clone(),
+        ourios_querier::QueryError::Storage { detail }
+        | ourios_querier::QueryError::StoreUnavailable { detail } => detail.clone(),
         other => other.to_string(),
     };
     log_exception(

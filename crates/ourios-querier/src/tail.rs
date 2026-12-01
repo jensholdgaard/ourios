@@ -285,23 +285,25 @@ impl crate::Querier {
         scope: file_set::DataScope<'_>,
         cuts: Option<&Cuts>,
         listing: Option<Vec<ListingTableUrl>>,
-    ) -> Result<(Vec<ListingTableUrl>, Option<TailRead>), Failure> {
+    ) -> Result<(Option<Vec<ListingTableUrl>>, Option<TailRead>), Failure> {
         let (Tailing::Read(source), Some(cuts)) = (&self.tail, cuts) else {
-            return Ok((listing.unwrap_or_default(), None));
+            return Ok((listing, None));
         };
         let read = source.read(scope.tenant, cuts, scope.window).await?;
         // Without a listing the store cannot be read, so neither can the
         // files published since: they are named, not listed again (§6.7).
         let Some(urls) = listing else {
-            return Ok((Vec::new(), Some(read)));
+            return Ok((None, Some(read)));
         };
         if read.published.is_empty() {
-            return Ok((urls, Some(read)));
+            return Ok((Some(urls), Some(read)));
         }
-        let urls = file_set::resolve_data_urls(&self.backend, ctx, scope)
-            .await
-            .map_err(Failure::Query)?;
-        Ok((urls, Some(read)))
+        match file_set::resolve_data_urls(&self.backend, ctx, scope).await {
+            Ok(urls) => Ok((Some(urls), Some(read))),
+            // The store went down after the listing: the tail answers.
+            Err(QueryError::StoreUnavailable { .. }) => Ok((None, Some(read))),
+            Err(e) => Err(Failure::Query(e)),
+        }
     }
 }
 

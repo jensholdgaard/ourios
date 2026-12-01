@@ -6,7 +6,7 @@ use ourios_core::record::BodyKind;
 use super::super::kept::tests::{entries, mined_log};
 use super::super::kept::{Bounds, Definitions, Kept, RowPage};
 use super::super::mining::MinedRow;
-use super::{encoded, referenced, servable};
+use super::{checkpoint_of, encoded, referenced, servable};
 use crate::replicated::raft::transport::tail::Refusal;
 
 fn kept(bounds: Bounds, cut: u64) -> Kept {
@@ -27,6 +27,18 @@ fn a_reader_below_the_cut_is_too_old() {
     assert_eq!(servable(&kept, 6), Ok(()));
     assert_eq!(servable(&kept, 8), Ok(()));
     assert_eq!(servable(&kept, 5), Err(Refusal::TooOld { oldest: 6 }));
+}
+
+/// RFC 0065 §6.7, a store outage: a `Tail` read reports the replica's last
+/// applied cut, so a querier that cannot read `checkpoint.json` reads from
+/// it; a reader below it is still too old.
+#[test]
+fn a_tail_read_reports_the_last_applied_cut() {
+    assert_eq!(checkpoint_of(&kept(Bounds::default(), 0), 0), Ok(0));
+    let kept = kept(Bounds::default(), 6);
+    assert_eq!(checkpoint_of(&kept, 6), Ok(6));
+    assert_eq!(checkpoint_of(&kept, 8), Ok(6));
+    assert_eq!(checkpoint_of(&kept, 5), Err(Refusal::TooOld { oldest: 6 }));
 }
 
 /// Rows the replica dropped for its bound leave a gap no reader below it

@@ -187,6 +187,10 @@ pub(crate) struct QueryLogsArgs {
     /// Maximum rendered rows to return (default 1000, cap 10000); the
     /// total match count always accompanies the rows.
     limit: Option<u64>,
+    /// Fail, naming what was unread, rather than answer when part of the
+    /// input could not be read (RFC 0065 B17). Default false: the result
+    /// then lists it under `tail_unavailable`.
+    require_complete: Option<bool>,
 }
 
 /// `list_templates` arguments (RFC 0027 §3.2).
@@ -474,13 +478,8 @@ impl OuriosMcp {
         // documented "maximum rendered rows" contract holds.
         let cap = args.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
         cap_rows_unless_aggregation(&mut query.stages, cap);
-        // Until the result names an unread tail (RFC 0065 T4b), a query
-        // fails rather than answer without it.
-        let options = visibility
-            .map_or_else(ourios_querier::QueryOptions::default, |v| {
-                ourios_querier::QueryOptions::default().with_visibility(v)
-            })
-            .with_require_complete();
+        let options =
+            crate::querier::query_options(visibility, args.require_complete.unwrap_or(false));
         let tenant = TenantId::new(tenant_arg);
         let started = std::time::Instant::now();
         let result = self
@@ -508,10 +507,10 @@ impl OuriosMcp {
                     elapsed,
                     crate::querier::query_error_type(&e),
                 );
-                return Err(query_tool_error(&e));
+                return incomplete_tool_error(&e).unwrap_or_else(|| Err(query_tool_error(&e)));
             }
         };
-        json_content(&LogQueryResponse::from(&result))
+        structured_content(&LogQueryResponse::from(&result))
     }
 
     /// List a tenant's mined template registry: one row per
@@ -791,10 +790,40 @@ fn now_unix_nano() -> u64 {
 /// `Error` with the JSON-RPC error code as `error.type` (semconv JSON-RPC:
 /// every error code is an error).
 fn tool_outcome(result: Result<CallToolResult, ErrorData>) -> Result<CallToolResult, ErrorData> {
-    if let Err(e) = &result {
-        ourios_core::telemetry::record_span_error(&tracing::Span::current(), &e.code.0.to_string());
+    if let Some(error_type) = failure_type(&result) {
+        ourios_core::telemetry::record_span_error(&tracing::Span::current(), &error_type);
     }
     result
+}
+
+/// The `error.type` a tool call failed with: a protocol error's code, or a
+/// tool error result's structured `error.kind` (RFC 0065 B17's
+/// `incomplete`); `None` for a call that succeeded.
+pub(crate) fn failure_type(result: &Result<CallToolResult, ErrorData>) -> Option<String> {
+    match result {
+        Err(e) => Some(e.code.0.to_string()),
+        Ok(r) if r.is_error == Some(true) => Some(
+            r.structured_content
+                .as_ref()
+                .and_then(|content| content["error"]["kind"].as_str())
+                .unwrap_or("tool_error")
+                .to_owned(),
+        ),
+        Ok(_) => None,
+    }
+}
+
+/// RFC 0065 B17: an incomplete query as a tool error whose structured
+/// content is the endpoint's `incomplete` body; `None` for any other error.
+fn incomplete_tool_error(
+    error: &ourios_querier::QueryError,
+) -> Option<Result<CallToolResult, ErrorData>> {
+    let body = crate::querier::IncompleteDto::of(error)?;
+    Some(
+        serde_json::to_value(body)
+            .map(CallToolResult::structured_error)
+            .map_err(|e| ErrorData::internal_error(format!("encode result: {e}"), None)),
+    )
 }
 
 /// A query-engine failure as a tool error: the engine's `Display` is the
@@ -817,6 +846,15 @@ fn json_content<T: serde::Serialize>(value: &T) -> Result<CallToolResult, ErrorD
     let text = serde_json::to_string(value)
         .map_err(|e| ErrorData::internal_error(format!("encode result: {e}"), None))?;
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+}
+
+/// [`json_content`], also as the tool's structured result: RFC 0065 §6.7
+/// puts `tail_unavailable` there, so a client reading structured results
+/// sees an unread tail. The text block is unchanged.
+fn structured_content<T: serde::Serialize>(value: &T) -> Result<CallToolResult, ErrorData> {
+    serde_json::to_value(value)
+        .map(CallToolResult::structured)
+        .map_err(|e| ErrorData::internal_error(format!("encode result: {e}"), None))
 }
 
 /// The RFC 0026/0029 bearer gate as an axum layer over the MCP service

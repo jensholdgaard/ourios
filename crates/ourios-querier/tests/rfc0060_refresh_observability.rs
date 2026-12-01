@@ -371,9 +371,11 @@ fn rfc0060_refresh_metrics() {
         .build()
         .expect("runtime");
     runtime.block_on(async {
-        bootstrap_act(&pipeline).await;
-        join_act(&pipeline).await;
-        failure_act(&pipeline).await;
+        // Boxed: each act holds a query's future, too large for the stack
+        // frame clippy allows.
+        Box::pin(bootstrap_act(&pipeline)).await;
+        Box::pin(join_act(&pipeline)).await;
+        Box::pin(failure_act(&pipeline)).await;
     });
 
     let rms = pipeline.collection();

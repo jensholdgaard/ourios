@@ -346,11 +346,43 @@ denies fails the query; it is never treated as "not replicated".
 `tail_peers` may differ from the receivers' while the tail pool changes.
 A peer that no longer hosts a group is asked last.
 
-A query fails rather than return fewer records when it cannot read a
-group's tail. A querier **without** `querier.tail` refuses to start over
-a store that holds a replicated layout, naming `querier.tail`. It also
-checks for one before every query, so a layout written after it started
-fails its next query.
+A query whose tail cannot be read still answers with the records already
+in Parquet, and names each group whose tail went unread in a top-level
+`tail_unavailable` array, omitted when every tail was read. The MCP
+`query_logs` tool carries the same array in its result and structured
+content. A client that ignores the field sees the response it always
+has, so set `require_complete` wherever a missing record must not pass
+for "nothing happened", such as in alerting rules:
+
+```sh
+curl -s http://localhost:4319/v1/query \
+  -H 'X-Ourios-Tenant: checkout' \
+  -H 'Content-Type: application/json' \
+  -d '{"query": "severity >= error | count", "require_complete": true}'
+```
+
+With it, the query fails with a retryable `503` instead, naming what was
+unread and returning no rows. `query_logs` takes `require_complete` as an
+argument and fails as a tool error with the same object as its
+structured content:
+
+```json
+{
+  "error": { "kind": "incomplete", "message": "..." },
+  "tail_unavailable": [ { "group": 3 } ]
+}
+```
+
+`require_complete` is a JSON boolean on a JSON body, the `{"query": …}`
+wrapper or the structured form alike; a plain-text body cannot carry it.
+A query also fails, `require_complete` or not, when the querier cannot
+read a group's cuts or the store's layout at all: it cannot then name
+every group it would miss.
+
+A querier **without** `querier.tail` refuses to start over a store that
+holds a replicated layout, naming `querier.tail`. It also checks for one
+before every query, so a layout written after it started fails its next
+query.
 
 ## Listener TLS
 

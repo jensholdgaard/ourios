@@ -366,3 +366,119 @@ pub(crate) fn after_local_listing(tenant_dir: &std::path::Path) {
         hook();
     }
 }
+
+/// How an [`OutageStore`] answers: up, unreachable, or refusing the
+/// credentials.
+#[derive(Clone)]
+pub(crate) struct Switch(Arc<std::sync::atomic::AtomicU8>);
+
+impl Switch {
+    /// Every call fails as an unreachable store's would (RFC 0065 §6.7).
+    pub(crate) fn down(&self) {
+        self.0.store(1, Ordering::SeqCst);
+    }
+
+    /// Every call fails as one the store refuses the credentials for.
+    pub(crate) fn deny(&self) {
+        self.0.store(2, Ordering::SeqCst);
+    }
+}
+
+/// A store that can go down, or deny every call, behind a [`Switch`].
+#[derive(Clone)]
+pub(crate) struct OutageStore {
+    inner: Arc<dyn ObjectStore>,
+    switch: Switch,
+}
+
+impl OutageStore {
+    /// `inner` behind a switch, and the switch.
+    pub(crate) fn new(inner: Arc<dyn ObjectStore>) -> (Self, Switch) {
+        let switch = Switch(Arc::new(std::sync::atomic::AtomicU8::new(0)));
+        let store = Self {
+            inner,
+            switch: switch.clone(),
+        };
+        (store, switch)
+    }
+
+    fn up(&self) -> Result<()> {
+        match self.switch.0.load(Ordering::SeqCst) {
+            0 => Ok(()),
+            1 => Err(object_store::Error::Generic {
+                store: "outage",
+                source: "the object store is unreachable".into(),
+            }),
+            _ => Err(object_store::Error::PermissionDenied {
+                path: String::new(),
+                source: "the store refused the credentials".into(),
+            }),
+        }
+    }
+}
+
+impl fmt::Debug for OutageStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "OutageStore({})", self.inner)
+    }
+}
+
+impl fmt::Display for OutageStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "OutageStore({})", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for OutageStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
+        self.up()?;
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.up()?;
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.up()?;
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        match self.up() {
+            Ok(()) => self.inner.delete_stream(locations),
+            Err(e) => futures::stream::once(async move { Err(e) }).boxed(),
+        }
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        match self.up() {
+            Ok(()) => self.inner.list(prefix),
+            Err(e) => futures::stream::once(async move { Err(e) }).boxed(),
+        }
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.up()?;
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.up()?;
+        self.inner.copy_opts(from, to, options).await
+    }
+}

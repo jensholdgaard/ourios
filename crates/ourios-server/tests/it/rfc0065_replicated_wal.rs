@@ -249,7 +249,7 @@ fn rfc0065_11_ack_to_queryable_is_under_five_seconds() {
 /// true` fails with HTTP `503` and an MCP tool error naming the group in
 /// the §6.7 wire form, and returns no rows.
 #[test]
-#[ignore = "RFC0065.14 stub — implemented with `require_complete` on the query endpoint and MCP"]
+#[ignore = "RFC0065.14 tail half implemented as crate tests over the querier router: querier_tail_tests::rfc0065_14_require_complete_fails_with_503_naming_the_tail and ::rfc0065_14_query_logs_require_complete_is_a_tool_error_naming_the_tail"]
 fn rfc0065_14_require_complete_fails_when_the_tail_is_unavailable() {
     todo!(
         "RFC0065.14 — `require_complete: true` with the tail unavailable gives \

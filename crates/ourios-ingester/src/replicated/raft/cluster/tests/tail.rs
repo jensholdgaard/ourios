@@ -153,7 +153,9 @@ async fn a_tail_replica_serves_a_tenants_rows_page_by_page() {
         from: 0,
     };
 
-    let TailPoint { read, published } = reads.tail(query).await.expect("a read point");
+    let TailPoint {
+        read, published, ..
+    } = reads.tail(query).await.expect("a read point");
     assert!(read >= last, "{read} is behind {last}");
     assert!(published.is_empty(), "nothing published yet");
 

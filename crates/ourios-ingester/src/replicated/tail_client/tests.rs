@@ -77,6 +77,7 @@ impl TailTarget for Fake {
             Answer::Hosts => Ok(TailPoint {
                 read: 42,
                 published: vec![format!("data/{}/published.parquet", query.tenant)],
+                checkpoint: REPLICA_CUT,
             }),
             Answer::NotHosted => Err(Refusal::NotHosted),
             Answer::TooOld => Err(Refusal::TooOld { oldest: 99 }),
@@ -499,5 +500,74 @@ fn fallbacks_take_turns_from_the_one_rotation() {
         most.zip(fewest)
             .is_some_and(|(most, fewest)| most - fewest <= 1),
         "{shares:?}"
+    );
+}
+
+/// The cut a fake tail replica reports, above the store's checkpoint so a
+/// test can tell which it read.
+const REPLICA_CUT: u64 = 12;
+
+/// RFC 0065 §6.7 and §3.8: during a store outage the reader keeps the
+/// layout and formation it read, and takes the cut from a tail replica,
+/// which holds it as the last checkpoint it applied.
+#[tokio::test]
+async fn during_an_outage_the_cut_comes_from_a_tail_replica() {
+    use crate::replicated::write::tests::outage;
+
+    let (host, _, _h) = peer(Answer::Hosts);
+    let (store, down) = outage::over(store());
+    let reader = reader(store, &[("t1", &host)]);
+    let before = reader.cuts("acme").await.expect("cuts");
+    assert_eq!(before, [GroupCut { group: 0, cut: 10 }], "from the store");
+
+    down.begin();
+    let during = reader.cuts("acme").await.expect("cuts during the outage");
+
+    assert_eq!(
+        during,
+        [GroupCut {
+            group: 0,
+            cut: REPLICA_CUT
+        }]
+    );
+}
+
+/// A checkpoint read the store denies is a configuration error, never an
+/// outage: it is not answered from a tail replica (RFC 0065 §3.8).
+#[tokio::test]
+async fn a_denied_checkpoint_read_is_not_an_outage() {
+    use crate::replicated::write::tests::outage;
+
+    let (host, seen, _h) = peer(Answer::Hosts);
+    let (store, down) = outage::over(store());
+    let reader = reader(store, &[("t1", &host)]);
+    reader.cuts("acme").await.expect("cuts");
+
+    down.deny();
+    let read = reader.cuts("acme").await;
+
+    assert!(
+        matches!(read, Err(TailFailure::Unavailable { group: Some(0), .. })),
+        "{read:?}"
+    );
+    assert_eq!(seen.asked(), 0, "no tail replica asked");
+}
+
+/// A reader that never read the layout cannot place the tenant during an
+/// outage, so no replica can give it a cut: unavailable, naming no group.
+#[tokio::test]
+async fn an_outage_before_the_layout_was_read_stays_unavailable() {
+    use crate::replicated::write::tests::outage;
+
+    let (host, _, _h) = peer(Answer::Hosts);
+    let (store, down) = outage::over(store());
+    let reader = reader(store, &[("t1", &host)]);
+
+    down.begin();
+    let read = reader.cuts("acme").await;
+
+    assert!(
+        matches!(read, Err(TailFailure::Unavailable { group: None, .. })),
+        "{read:?}"
     );
 }

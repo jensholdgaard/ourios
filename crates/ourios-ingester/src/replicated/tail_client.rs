@@ -337,8 +337,27 @@ impl TailReader {
     /// The seq of `log`'s checkpoint cut; `0` before its first checkpoint.
     async fn checkpoint(&self, group: u32, log: u32) -> Result<u64, TailFailure> {
         let key = pointer::key(log);
-        let Some(bytes) = self.read_opt(&key, Some(group)).await? else {
-            return Ok(0);
+        let bytes = match self.store.get(&key).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.is_not_found() => return Ok(0),
+            // A denied read is a configuration error, never an outage.
+            Err(e) if e.is_permission_denied() => {
+                return Err(TailFailure::Unavailable {
+                    group: Some(group),
+                    reason: format!("{key}: {e}"),
+                });
+            }
+            // §6.7: during an outage the cut is the tail replica's last
+            // applied checkpoint.
+            Err(e) => {
+                return self
+                    .replica_cut(group)
+                    .await
+                    .map_err(|replica| TailFailure::Unavailable {
+                        group: Some(group),
+                        reason: format!("{key}: {e}; from the tail replicas: {replica}"),
+                    });
+            }
         };
         pointer::decode(&bytes, log)
             .map(|cut| cut.seq)
@@ -346,6 +365,35 @@ impl TailReader {
                 group: Some(group),
                 reason: format!("{key}: {e:?}"),
             })
+    }
+
+    /// The cut of the last checkpoint a tail replica of `group` applied,
+    /// asked as a reader past every row, which is never too old, so the
+    /// replica answers with its cut alone. The replicas are asked in the
+    /// group's rotation, as reads are.
+    async fn replica_cut(&self, group: u32) -> Result<u64, String> {
+        let mut reason = "no tail peer hosts the group".to_owned();
+        let mut tried = Vec::new();
+        while let Some(peer) = self.next_peer(group, &tried) {
+            let query = TailQuery {
+                group,
+                tenant: String::new(),
+                from: u64::MAX,
+            };
+            match asked(self.peers.tail(&peer, query, self.patience).await) {
+                Ok(point) => {
+                    self.found(group, &peer);
+                    return Ok(point.checkpoint);
+                }
+                Err(Asked::Failed(why)) => {
+                    self.lost(group, &peer);
+                    reason = format!("{peer}: {why}");
+                }
+                Err(Asked::NotHosted | Asked::TooOld) => self.lost(group, &peer),
+            }
+            tried.push(peer);
+        }
+        Err(reason)
     }
 
     /// The object at `key`, `None` when the store holds none; any other

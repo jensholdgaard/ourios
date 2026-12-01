@@ -30,6 +30,7 @@ fn point() -> TailPoint {
     TailPoint {
         read: 42,
         published: vec!["data/tenant_id=acme/x.parquet".to_owned()],
+        checkpoint: 9,
     }
 }
 

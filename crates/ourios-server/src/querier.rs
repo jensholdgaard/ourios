@@ -733,7 +733,7 @@ pub(crate) fn query_error_type(error: &ourios_querier::QueryError) -> &'static s
     match error {
         QueryError::TenantRequired => "tenant_required",
         QueryError::InvalidQuery { .. } => "invalid_query",
-        QueryError::Storage { .. } => "storage",
+        QueryError::Storage { .. } | QueryError::StoreUnavailable { .. } => "storage",
         QueryError::Forbidden { .. } => "permission_denied",
         // RFC 0065 B17: part of the input unread, completeness required.
         QueryError::Incomplete { .. } => "incomplete",
@@ -941,6 +941,10 @@ pub(crate) struct LogQueryResponse {
     /// every tail was read.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tail_unavailable: Vec<TailGroupDto>,
+    /// RFC 0065 B17: the object keys and partition prefixes the store could
+    /// not serve during an outage; omitted when it answered.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    parquet_unavailable: Vec<ObjectKeyDto>,
 }
 
 /// One entry of RFC 0065's `tail_unavailable`.
@@ -1034,6 +1038,11 @@ impl From<&QueryResult> for LogQueryResponse {
                 .tail_unavailable
                 .iter()
                 .map(|&group| TailGroupDto { group })
+                .collect(),
+            parquet_unavailable: r
+                .parquet_unavailable
+                .iter()
+                .map(|key| ObjectKeyDto { key: key.clone() })
                 .collect(),
         }
     }
@@ -1500,7 +1509,8 @@ fn query_error_response(error: &ourios_querier::QueryError) -> Response {
 /// debug but `error.type`.
 fn log_server_exception(error: &ourios_querier::QueryError) {
     let message = match error {
-        ourios_querier::QueryError::Storage { detail } => detail.clone(),
+        ourios_querier::QueryError::Storage { detail }
+        | ourios_querier::QueryError::StoreUnavailable { detail } => detail.clone(),
         other => other.to_string(),
     };
     log_exception(

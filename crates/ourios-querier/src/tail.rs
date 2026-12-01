@@ -245,6 +245,11 @@ impl crate::Querier {
         })
     }
 
+    /// Whether this querier reads a tail beside its Parquet.
+    pub(crate) fn reads_tail(&self) -> bool {
+        matches!(self.tail, Tailing::Read(_))
+    }
+
     /// §6.7 step 1: the tenant's groups' cuts, read before the listing;
     /// `None` without a tail.
     pub(crate) async fn tail_cuts(&self, tenant: &TenantId) -> Result<Option<Cuts>, Failure> {
@@ -279,20 +284,45 @@ impl crate::Querier {
         ctx: &SessionContext,
         scope: file_set::DataScope<'_>,
         cuts: Option<&Cuts>,
-        urls: Vec<ListingTableUrl>,
-    ) -> Result<(Vec<ListingTableUrl>, Option<TailRead>), Failure> {
+        listing: Option<Vec<ListingTableUrl>>,
+    ) -> Result<(Option<Vec<ListingTableUrl>>, Option<TailRead>), Failure> {
         let (Tailing::Read(source), Some(cuts)) = (&self.tail, cuts) else {
-            return Ok((urls, None));
+            return Ok((listing, None));
         };
         let read = source.read(scope.tenant, cuts, scope.window).await?;
+        // Without a listing the store cannot be read, so neither can the
+        // files published since: they are named, not listed again (§6.7).
+        let Some(urls) = listing else {
+            return Ok((None, Some(read)));
+        };
         if read.published.is_empty() {
-            return Ok((urls, Some(read)));
+            return Ok((Some(urls), Some(read)));
         }
-        let urls = file_set::resolve_data_urls(&self.backend, ctx, scope)
-            .await
-            .map_err(Failure::Query)?;
-        Ok((urls, Some(read)))
+        match file_set::resolve_data_urls(&self.backend, ctx, scope).await {
+            Ok(urls) => Ok((Some(urls), Some(read))),
+            // The store went down after the listing: the tail answers.
+            Err(QueryError::StoreUnavailable { .. }) => Ok((None, Some(read))),
+            Err(e) => Err(Failure::Query(e)),
+        }
     }
+}
+
+/// What an `outage` leaves unread of the store, sorted: the tenant's
+/// partition `prefix`, which could not be listed, and the files the `tail`
+/// names as published above its cut (RFC 0065 §6.7); nothing otherwise.
+pub(crate) fn unreachable_parquet(
+    outage: bool,
+    prefix: &str,
+    tail: Option<&TailRead>,
+) -> Vec<String> {
+    if !outage {
+        return Vec::new();
+    }
+    let mut keys = vec![format!("{prefix}/")];
+    keys.extend(tail.iter().flat_map(|read| read.published.iter().cloned()));
+    keys.sort_unstable();
+    keys.dedup();
+    keys
 }
 
 /// The groups of `cuts`, sorted: those whose tail a failed read leaves
@@ -527,16 +557,21 @@ impl crate::Querier {
         ctx: &SessionContext,
         tenant: &TenantId,
         tail: Option<&TailRead>,
-        (acquired, body): (Option<MapAcquisition>, bool),
+        (acquired, body, outage): (Option<MapAcquisition>, bool, bool),
     ) -> Result<(crate::Rendering, Option<TemplateRegistry>), QueryError> {
         let Some(read) = tail else {
             let rendering = crate::Rendering {
                 acquired,
                 templates: Vec::new(),
+                outage,
             };
             return Ok((rendering, None));
         };
-        let (acquired, registry) = if body {
+        let (acquired, registry) = if outage {
+            // The stored map cannot be read: the tail's definitions alone.
+            let registry = body.then(|| registry_with(&TemplateRegistry::new(), &read.templates));
+            (None, registry)
+        } else if body {
             let (acquisition, registry) = self.tail_registry(tenant, read).await?;
             if let Some(counter) = crate::fetch_count::counter(ctx) {
                 counter.add(acquisition.fetched);
@@ -549,6 +584,7 @@ impl crate::Querier {
         let rendering = crate::Rendering {
             acquired,
             templates: read.templates.clone(),
+            outage,
         };
         Ok((rendering, registry))
     }

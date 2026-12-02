@@ -1,7 +1,7 @@
 ---
 rfc: 0021
 title: Coordinated DataFusion / Arrow upgrade — phased behind upstream
-status: red
+status: green
 author: Jens Holdgaard Pedersen <jens@holdgaard.org>
 drafting-assistance: Claude
 created: 2026-07-03
@@ -10,6 +10,14 @@ superseded-by: —
 ---
 
 # RFC 0021 — Coordinated DataFusion / Arrow upgrade, phased behind upstream
+
+> **Status: `green` (2026-12-02) — phase 2b complete.** #846 moved the
+> workspace to DataFusion 56.0.0, arrow/parquet 60.2.0, object_store
+> 0.14.2 and MSRV 1.95, and discharged both phase 2b criteria (§5):
+> RFC0021.7's localstack CAS suites pass on object_store 0.14.2, and
+> RFC0021.9's quick-xml check passes with quick-xml 0.41.0 in both
+> lockfiles and no ignore left. Every §5 criterion passes. Statistics
+> collection stays off (§3.2c). The banners below are the history.
 
 > **Status: `red` (2026-12-02) — phase 2b opened.** DataFusion 56.0.0
 > is on crates.io and accepts object_store 0.14 (it ships on
@@ -251,7 +259,7 @@ which pin the setting itself and would otherwise fail by construction.
 
 Scenario RFC0021.10 is the criterion. The status stays `green`.
 
-### 3.2b Phase 2b — object_store ≥ 0.14 (opened 2026-12-02)
+### 3.2b Phase 2b — object_store ≥ 0.14 (landed 2026-12-02, #846)
 
 DataFusion 56.0.0 fired this trigger (header). Before it, DataFusion
 55 still pinned `object_store ^0.13.2`, so this half did not open.
@@ -305,14 +313,17 @@ Scenario ids `RFC0021.<m>`. Phase 1 = `.1`–`.6`; phase 2a = `.8` and
 the deny half of `.9`; phase 2b = `.7` and the quick-xml half of `.9`.
 **This section lists only criteria whose trigger has fired** — `green`
 means all of them pass, per `docs/rfcs/README.md`. Phase 2b's trigger
-fired with DataFusion 56.0.0, so its criteria are listed here as red
-stubs (§5b records the activation).
+fired with DataFusion 56.0.0; its criteria were added here as red
+stubs (§5b records the activation) and #846 turned them green.
 
-> **Status note (2026-12-02):** phase 2b's trigger fired with
-> DataFusion 56.0.0. RFC0021.7 and RFC0021.9's phase-2b half are now
-> listed below as red stubs; they turn green when #846's CI passes
-> the localstack CAS suites and `cargo deny check` with the quick-xml
-> ignores removed.
+> **Status note (2026-12-02, green):** #846 discharged phase 2b.
+> RFC0021.7 and RFC0021.9's phase-2b half both pass, so every
+> criterion below is green.
+>
+> **Status note (2026-12-02, red):** phase 2b's trigger fired with
+> DataFusion 56.0.0. RFC0021.7 and RFC0021.9's phase-2b half were
+> listed below as red stubs until #846's CI passed the localstack CAS
+> suites and `cargo deny check` with the quick-xml ignores removed.
 
 > **Status note (2026-08-29):** phase 1 discharged 2026-07-03 (#339,
 > #340; indicative B1/B2 ci-runner run on #340). Phase 2a discharged
@@ -389,19 +400,23 @@ stubs (§5b records the activation).
 > ignore was removed). The quick-xml half of this criterion is phase
 > 2b's, below.
 
-> **Scenario RFC0021.7 (phase 2b — red) — CAS survives object_store 0.14.**
+> **Scenario RFC0021.7 (phase 2b — green) — CAS survives object_store 0.14.**
 > Given the object_store bump,
 > When the RFC0013.3/.4 conditional-PUT localstack suites run,
 > Then concurrent-sweep publish semantics are preserved.
-> Stub: `rfc0021_7_cas_survives_object_store_0_14`, pointing at the
-> RFC0013.3/.4 suites.
+> Discharged by RFC0013.3/.4 passing against localstack on
+> object_store 0.14.2 (#846's s3 integration job); the marker
+> `rfc0021_7_cas_survives_object_store_0_14` points at them.
 
-> **Scenario RFC0021.9 (phase 2b half — red) — quick-xml ignores retired.**
+> **Scenario RFC0021.9 (phase 2b half — green) — quick-xml ignores retired.**
 > Given the object_store ≥ 0.14 transitive set,
 > When `cargo deny check` runs with the renovate hold lifted (#313),
 > Then it passes with the quick-xml ignores removed iff object_store
 > pins quick-xml ≥ 0.41.
-> Stub: `rfc0021_9_quick_xml_ignores_are_retired`.
+> Two checks cover it: `rfc0021_9_quick_xml_ignores_are_retired`
+> asserts quick-xml ≥ 0.41 in both lockfiles and no RUSTSEC-2026-0194/0195
+> ignore left, and CI's `cargo deny` job runs `cargo deny check` on the
+> result.
 
 ### 5b. Phase 2b criteria (activated 2026-12-02)
 

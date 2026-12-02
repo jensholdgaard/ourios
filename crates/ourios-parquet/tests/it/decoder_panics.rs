@@ -99,6 +99,18 @@ fn decode_via(via: Via, name: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// Each `(via, name)` fixture comes back as a `DecodePanicked` error
+/// naming its object.
+fn assert_each_names_its_object<'a>(cases: impl IntoIterator<Item = (Via, &'a str)>) {
+    for (via, name) in cases {
+        // Act
+        let named = decode_via(via, name);
+
+        // Assert
+        assert_eq!(named, Ok(PathBuf::from(name)), "{via:?}");
+    }
+}
+
 #[test]
 #[ignore = "superseded: parquet 60 rejects two of the audit fixtures with its own error \
             instead of panicking; see \
@@ -109,13 +121,7 @@ fn both_readers_turn_decoder_panics_into_typed_errors_naming_the_object() {
         .map(|name| (Via::AuditReader, name))
         .into_iter()
         .chain(DATA_FIXTURES.map(|name| (Via::DataReader, name)));
-    for (via, name) in cases {
-        // Act
-        let named = decode_via(via, name);
-
-        // Assert
-        assert_eq!(named, Ok(PathBuf::from(name)), "{via:?}");
-    }
+    assert_each_names_its_object(cases);
 }
 
 #[test]
@@ -128,13 +134,7 @@ fn both_readers_turn_the_remaining_decoder_panics_into_typed_errors() {
         .map(|name| (Via::AuditReader, name))
         .into_iter()
         .chain(DATA_FIXTURES.map(|name| (Via::DataReader, name)));
-    for (via, name) in cases {
-        // Act
-        let named = decode_via(via, name);
-
-        // Assert
-        assert_eq!(named, Ok(PathBuf::from(name)), "{via:?}");
-    }
+    assert_each_names_its_object(cases);
 }
 
 #[test]
@@ -143,13 +143,7 @@ fn both_readers_turn_the_decoder_panics_parquet_60_2_keeps_into_typed_errors() {
         .map(|name| (Via::AuditReader, name))
         .into_iter()
         .chain(PANICKING_DATA_FIXTURES.map(|name| (Via::DataReader, name)));
-    for (via, name) in cases {
-        // Act
-        let named = decode_via(via, name);
-
-        // Assert
-        assert_eq!(named, Ok(PathBuf::from(name)), "{via:?}");
-    }
+    assert_each_names_its_object(cases);
 }
 
 /// An out-of-bounds dictionary index and an oversized bit width no longer
@@ -287,35 +281,7 @@ fn record(i: u64) -> MinedRecord {
             compaction_reports_a_decoder_panic_instead_of_aborting and \
             compaction_refuses_the_input_parquet_60_2_rejects"]
 fn compaction_reports_a_corrupt_input_instead_of_aborting() {
-    for name in DATA_FIXTURES {
-        // Arrange: two committed inputs, one then overwritten by a corrupt
-        // object.
-        let bucket = tempfile::TempDir::new().expect("temp dir");
-        let store = Store::local(bucket.path()).expect("local store");
-        let partition = PartitionKey::derive(&record(0)).expect("derive partition");
-        let mut keys = Vec::new();
-        for i in 0..2 {
-            let mut writer = Writer::open_in(&store, partition.clone()).expect("open writer");
-            writer.append_records(&[record(i)]).expect("append");
-            keys.push(writer.close().expect("close").key);
-        }
-        store
-            .put_blocking(&keys[1], fixture(name).to_vec())
-            .expect("corrupt an input");
-
-        // Act
-        let compacted = compact_partition(&store, &partition);
-
-        // Assert
-        assert!(
-            matches!(
-                &compacted,
-                Err(CompactionError::Read(ReaderError::DecodePanicked { path, .. }))
-                    if path == Path::new(&keys[1])
-            ),
-            "{name}: {compacted:?}",
-        );
-    }
+    assert_compaction_names_the_corrupt_input(&DATA_FIXTURES);
 }
 
 /// A partition of two committed inputs, the second then overwritten by the
@@ -339,7 +305,13 @@ fn partition_with_corrupt_input(name: &str) -> (tempfile::TempDir, Store, Partit
 
 #[test]
 fn compaction_reports_a_decoder_panic_instead_of_aborting() {
-    for name in PANICKING_DATA_FIXTURES {
+    assert_compaction_names_the_corrupt_input(&PANICKING_DATA_FIXTURES);
+}
+
+/// Compacting a partition whose second input is each fixture in `names`
+/// fails with a `DecodePanicked` read error naming that input.
+fn assert_compaction_names_the_corrupt_input(names: &[&str]) {
+    for &name in names {
         // Arrange
         let (_bucket, store, partition, corrupt) = partition_with_corrupt_input(name);
 

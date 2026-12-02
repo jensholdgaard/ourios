@@ -54,8 +54,8 @@
         "parquet"
       ],
       "groupName": "arrow + parquet",
-      "allowedVersions": "<60",
-      "description": "arrow and parquet share one version number and must move together (parquet 59.x pins arrow-* ^59.x), so a bump to either alone fails resolution. Renovate PR #776 did exactly that: parquet 59.2 to 59.3 while arrow-* stayed on 59.2, because this rule matched only arrow. Grouping them lands both in one PR. Held below 60 because DataFusion 55 pins arrow/parquet ^59.2; the next major is the RFC 0021 phase-2 pattern and lifts together with the DataFusion bump that requires it."
+      "allowedVersions": "<61",
+      "description": "arrow and parquet share one version number and must move together (parquet 59.x pins arrow-* ^59.x), so a bump to either alone fails resolution. Renovate PR #776 did exactly that: parquet 59.2 to 59.3 while arrow-* stayed on 59.2, because this rule matched only arrow. Grouping them lands both in one PR. Held below 61 because DataFusion 56 pins arrow/parquet ^60.1; 60.x patch and security releases flow, and the next major is the RFC 0021 phase-2 pattern and lifts together with the DataFusion bump that requires it."
     },
     {
       "matchManagers": [
@@ -67,26 +67,6 @@
       ],
       "groupName": "opentelemetry",
       "description": "opentelemetry, opentelemetry_sdk, opentelemetry-proto, opentelemetry-otlp, opentelemetry-appender-tracing and tracing-opentelemetry share one opentelemetry minor and must move together: tracing-opentelemetry pins the opentelemetry it was built against, so bumping the rest ahead of it leaves two opentelemetry versions in the lockfile and SdkTracer no longer satisfies the Tracer bound OpenTelemetryLayer names (Renovate PR #815, held back in 3e230ef because tracing-opentelemetry 0.33.0 still pins opentelemetry 0.32). Grouped rather than held: the bump is wanted as soon as tracing-opentelemetry ships against the new minor, and a grouped PR either resolves cleanly or fails CI as one unit. Run cargo tree -i opentelemetry on the PR if it fails."
-    },
-    {
-      "matchManagers": [
-        "cargo"
-      ],
-      "matchPackageNames": [
-        "zstd"
-      ],
-      "allowedVersions": "<0.14.0",
-      "description": "Hold zstd at 0.13.x. The direct zstd dependency in ourios-bench and ourios-querier exists to share the copy parquet already pulls in (see their Cargo.toml comments), and parquet 59 pins zstd ^0.13. A standalone bump to 0.14 resolves, but only by adding a second zstd and zstd-safe to the tree, the opposite of why the dependency is declared (Renovate PR #776). Lift together with the parquet that requires zstd 0.14."
-    },
-    {
-      "matchManagers": [
-        "cargo"
-      ],
-      "matchPackageNames": [
-        "object_store"
-      ],
-      "allowedVersions": "<0.14.0",
-      "description": "Hold object_store at 0.13.x. DataFusion 55 still pins object_store ^0.13.2, and ourios-querier hands ourios-parquet's Store::object_store() to DataFusion's register_object_store (RFC 0013 \u00a72.2), so the two crates must share one object_store version. Bumping to 0.14 splits the Arc<dyn ObjectStore> type at that boundary and breaks the build. This is RFC 0021 phase 2b (epic #314): lift when a released DataFusion accepts object_store 0.14. The DataFusion 55 upgrade did not open it."
     },
     {
       "matchManagers": [

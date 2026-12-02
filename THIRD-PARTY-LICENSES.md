@@ -19,11 +19,11 @@ dependencies (tests, benchmarks) are excluded because they are not shipped.
 
 | License | Crates |
 | --- | --- |
-| `Apache-2.0` | 383 |
-| `MIT` | 79 |
+| `Apache-2.0` | 390 |
+| `MIT` | 85 |
 | `Unicode-3.0` | 20 |
-| `BSD-3-Clause` | 12 |
-| `ISC` | 4 |
+| `BSD-3-Clause` | 13 |
+| `ISC` | 6 |
 | `Zlib` | 3 |
 | `CDLA-Permissive-2.0` | 2 |
 | `BSD-2-Clause` | 1 |
@@ -469,12 +469,6 @@ Used by:
 
 Used by:
 
-- `arrow-arith` 59.2.0 — <https://github.com/apache/arrow-rs>
-- `arrow-csv` 59.2.0 — <https://github.com/apache/arrow-rs>
-- `arrow-json` 59.2.0 — <https://github.com/apache/arrow-rs>
-- `arrow-row` 59.2.0 — <https://github.com/apache/arrow-rs>
-- `arrow-string` 59.2.0 — <https://github.com/apache/arrow-rs>
-- `arrow` 59.2.0 — <https://github.com/apache/arrow-rs>
 - `cmov` 0.5.4 — <https://github.com/RustCrypto/utils>
 - `crc32c` 0.6.9 — <https://github.com/zowens/crc32c>
 - `ctutils` 0.4.8 — <https://github.com/RustCrypto/utils>
@@ -701,7 +695,7 @@ Used by:
 
 Used by:
 
-- `object_store` 0.13.2 — <https://github.com/apache/arrow-rs-object-store>
+- `object_store` 0.14.2 — <https://github.com/apache/arrow-rs-object-store>
 
 <details>
 <summary>Full license text</summary>
@@ -920,36 +914,36 @@ Used by:
 
 Used by:
 
-- `datafusion-catalog-listing` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-catalog` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-common-runtime` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-common` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-datasource-arrow` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-datasource-csv` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-datasource-json` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-datasource-parquet` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-datasource` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-doc` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-execution` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-expr-common` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-expr` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-functions-aggregate-common` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-functions-aggregate` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-functions-nested` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-functions-table` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-functions-window-common` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-functions-window` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-functions` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-macros` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-optimizer` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-physical-expr-adapter` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-physical-expr-common` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-physical-expr` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-physical-optimizer` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-physical-plan` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-pruning` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion-session` 55.3.0 — <https://github.com/apache/datafusion>
-- `datafusion` 55.3.0 — <https://github.com/apache/datafusion>
+- `datafusion-catalog-listing` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-catalog` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-common-runtime` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-common` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-datasource-arrow` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-datasource-csv` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-datasource-json` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-datasource-parquet` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-datasource` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-doc` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-execution` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-expr-common` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-expr` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-functions-aggregate-common` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-functions-aggregate` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-functions-nested` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-functions-table` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-functions-window-common` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-functions-window` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-functions` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-macros` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-optimizer` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-physical-expr-adapter` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-physical-expr-common` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-physical-expr` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-physical-optimizer` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-physical-plan` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-pruning` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion-session` 56.0.0 — <https://github.com/apache/datafusion>
+- `datafusion` 56.0.0 — <https://github.com/apache/datafusion>
 
 <details>
 <summary>Full license text</summary>
@@ -1176,15 +1170,22 @@ License: http://www.apache.org/licenses/LICENSE-2.0
 
 Used by:
 
-- `arrow-array` 59.3.3 — <https://github.com/apache/arrow-rs>
-- `arrow-buffer` 59.3.3 — <https://github.com/apache/arrow-rs>
-- `arrow-cast` 59.3.3 — <https://github.com/apache/arrow-rs>
-- `arrow-data` 59.3.3 — <https://github.com/apache/arrow-rs>
-- `arrow-ipc` 59.3.3 — <https://github.com/apache/arrow-rs>
-- `arrow-ord` 59.3.3 — <https://github.com/apache/arrow-rs>
-- `arrow-schema` 59.3.3 — <https://github.com/apache/arrow-rs>
-- `arrow-select` 59.3.3 — <https://github.com/apache/arrow-rs>
-- `parquet` 59.3.3 — <https://github.com/apache/arrow-rs>
+- `arrow-arith` 60.2.0 — <https://github.com/apache/arrow-rs>
+- `arrow-array` 60.2.0 — <https://github.com/apache/arrow-rs>
+- `arrow-buffer` 60.2.0 — <https://github.com/apache/arrow-rs>
+- `arrow-cast` 60.2.0 — <https://github.com/apache/arrow-rs>
+- `arrow-cmp` 60.2.0 — <https://github.com/apache/arrow-rs>
+- `arrow-csv` 60.2.0 — <https://github.com/apache/arrow-rs>
+- `arrow-data` 60.2.0 — <https://github.com/apache/arrow-rs>
+- `arrow-ipc` 60.2.0 — <https://github.com/apache/arrow-rs>
+- `arrow-json` 60.2.0 — <https://github.com/apache/arrow-rs>
+- `arrow-ord` 60.2.0 — <https://github.com/apache/arrow-rs>
+- `arrow-row` 60.2.0 — <https://github.com/apache/arrow-rs>
+- `arrow-schema` 60.2.0 — <https://github.com/apache/arrow-rs>
+- `arrow-select` 60.2.0 — <https://github.com/apache/arrow-rs>
+- `arrow-string` 60.2.0 — <https://github.com/apache/arrow-rs>
+- `arrow` 60.2.0 — <https://github.com/apache/arrow-rs>
+- `parquet` 60.2.0 — <https://github.com/apache/arrow-rs>
 
 <details>
 <summary>Full license text</summary>
@@ -2294,6 +2295,7 @@ Used by:
 - `anyerror` 0.1.13 — <https://github.com/drmingdrmer/anyerror>
 - `backoff-series` 0.1.1 — <https://github.com/drmingdrmer/backoff-series>
 - `base2histogram` 0.2.3 — <https://github.com/drmingdrmer/base2histogram>
+- `crc-fast` 1.10.0 — <https://github.com/awesomized/crc-fast-rust>
 - `crypto-primes` 0.7.2 — <https://github.com/entropyxyz/crypto-primes>
 - `display-more` 0.2.6 — <https://github.com/drmingdrmer/display-more>
 - `opentelemetry-proto` 0.32.0 — <https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-proto>
@@ -5581,6 +5583,7 @@ Used by:
 - `bumpalo` 3.20.3 — <https://github.com/fitzgen/bumpalo>
 - `cc` 1.2.65 — <https://github.com/rust-lang/cc-rs>
 - `cfg-if` 1.0.4 — <https://github.com/rust-lang/cfg-if>
+- `cmake` 0.1.58 — <https://github.com/rust-lang/cmake-rs>
 - `const-random-macro` 0.1.16 — <https://github.com/tkaitchuck/constrandom>
 - `const-random` 0.1.18 — <https://github.com/tkaitchuck/constrandom>
 - `core-foundation-sys` 0.8.7 — <https://github.com/servo/core-foundation-rs>
@@ -5611,13 +5614,13 @@ Used by:
 - `idna` 1.1.0 — <https://github.com/servo/rust-url/>
 - `idna_adapter` 1.2.2 — <https://github.com/hsivonen/idna_adapter>
 - `indexmap` 2.14.0 — <https://github.com/indexmap-rs/indexmap>
-- `itertools` 0.14.0 — <https://github.com/rust-itertools/itertools>
 - `itertools` 0.15.0 — <https://github.com/rust-itertools/itertools>
 - `jobserver` 0.1.34 — <https://github.com/rust-lang/jobserver-rs>
 - `js-sys` 0.3.103 — <https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys>
 - `lazy_static` 1.5.0 — <https://github.com/rust-lang-nursery/lazy-static.rs>
 - `linux-raw-sys` 0.12.1 — <https://github.com/sunfishcode/linux-raw-sys>
 - `lock_api` 0.4.14 — <https://github.com/Amanieu/parking_lot>
+- `lock_api` 0.5.0 — <https://github.com/Amanieu/parking_lot>
 - `log` 0.4.33 — <https://github.com/rust-lang/log>
 - `maplit` 1.0.2 — <https://github.com/bluss/maplit>
 - `mime` 0.3.17 — <https://github.com/hyperium/mime>
@@ -5630,6 +5633,8 @@ Used by:
 - `once_cell` 1.21.4 — <https://github.com/matklad/once_cell>
 - `openssl-probe` 0.2.1 — <https://github.com/rustls/openssl-probe>
 - `parking_lot` 0.12.5 — <https://github.com/Amanieu/parking_lot>
+- `parking_lot` 0.13.0 — <https://github.com/Amanieu/parking_lot>
+- `parking_lot_core` 0.10.0 — <https://github.com/Amanieu/parking_lot>
 - `parking_lot_core` 0.9.12 — <https://github.com/Amanieu/parking_lot>
 - `percent-encoding` 2.3.2 — <https://github.com/servo/rust-url/>
 - `petgraph` 0.8.3 — <https://github.com/petgraph/petgraph>
@@ -6351,7 +6356,7 @@ Used by:
 - `elliptic-curve` 0.14.3 — <https://github.com/RustCrypto/traits>
 - `hmac` 0.13.0 — <https://github.com/RustCrypto/MACs>
 - `hybrid-array` 0.4.13 — <https://github.com/RustCrypto/hybrid-array>
-- `md-5` 0.10.6 — <https://github.com/RustCrypto/hashes>
+- `md-5` 0.11.0 — <https://github.com/RustCrypto/hashes>
 - `p256` 0.14.0 — <https://github.com/RustCrypto/elliptic-curves>
 - `p384` 0.14.0 — <https://github.com/RustCrypto/elliptic-curves>
 - `pem-rfc7468` 1.0.0 — <https://github.com/RustCrypto/formats>
@@ -7458,9 +7463,11 @@ Used by:
 - `arraydeque` 0.5.1 — <https://github.com/andylokandy/arraydeque>
 - `asn1-rs-impl` 0.2.0 — <https://github.com/rusticata/asn1-rs.git>
 - `async-trait` 0.1.92 — <https://github.com/dtolnay/async-trait>
+- `aws-lc-sys` 0.47.0 — <https://github.com/aws/aws-lc-rs>
 - `blake3` 1.8.8 — <https://github.com/BLAKE3-team/BLAKE3>
 - `const-hex` 1.19.1 — <https://github.com/danipopes/const-hex>
 - `constant_time_eq` 0.6.2 — <https://codeberg.org/cesarb/constant_time_eq>
+- `dunce` 1.0.5 — <https://gitlab.com/kornelski/dunce>
 - `dyn-clone` 1.0.20 — <https://github.com/dtolnay/dyn-clone>
 - `fiat-crypto` 0.3.0 — <https://github.com/mit-plv/fiat-crypto>
 - `flatbuffers` 25.12.19 — <https://github.com/google/flatbuffers>
@@ -7523,7 +7530,7 @@ Used by:
 - `time` 0.3.53 — <https://github.com/time-rs/time>
 - `unicode-ident` 1.0.24 — <https://github.com/dtolnay/unicode-ident>
 - `utf8parse` 0.2.2 — <https://github.com/alacritty/vte>
-- `wasm-streams` 0.4.2 — <https://github.com/MattiasBuelens/wasm-streams/>
+- `wasm-streams` 0.5.0 — <https://github.com/MattiasBuelens/wasm-streams/>
 
 <details>
 <summary>Full license text</summary>
@@ -8440,9 +8447,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- `zstd-safe` 7.4.2 — <https://github.com/gyscos/zstd-rs>
+- `zstd-safe` 8.4.0 — <https://github.com/gyscos/zstd-rs>
 - `zstd-sys` 2.2.0+zstd.1.6.0 — <https://github.com/gyscos/zstd-rs>
-- `zstd` 0.13.6 — <https://github.com/gyscos/zstd-rs>
+- `zstd` 0.14.5 — <https://github.com/gyscos/zstd-rs>
 
 <details>
 <summary>Full license text</summary>
@@ -8485,8 +8492,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- `alloc-no-stdlib` 2.0.4 — <https://github.com/dropbox/rust-alloc-no-stdlib>
-- `brotli` 8.0.4 — <https://github.com/dropbox/rust-brotli>
+- `alloc-no-stdlib` 3.0.0 — <https://github.com/dropbox/rust-alloc-no-stdlib>
+- `brotli` 9.1.3 — <https://github.com/dropbox/rust-brotli>
 
 <details>
 <summary>Full license text</summary>
@@ -8645,7 +8652,8 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- `alloc-stdlib` 0.2.4 — <https://github.com/dropbox/rust-alloc-no-stdlib>
+- `alloc-stdlib` 0.3.0 — <https://github.com/dropbox/rust-alloc-no-stdlib>
+- `aws-lc-sys` 0.47.0 — <https://github.com/aws/aws-lc-rs>
 
 <details>
 <summary>Full license text</summary>
@@ -9081,6 +9089,30 @@ third-party/chromium/LICENSE.
 
 </details>
 
+### ISC License (`ISC`)
+
+Used by:
+
+- `aws-lc-rs` 1.19.0 — <https://github.com/aws/aws-lc-rs>
+- `aws-lc-sys` 0.47.0 — <https://github.com/aws/aws-lc-rs>
+
+<details>
+<summary>Full license text</summary>
+
+```text
+ISC License:
+
+Copyright (c) 2004-2010 by Internet Systems Consortium, Inc. ("ISC")
+Copyright (c) 1995-2003 by Internet Software Consortium
+
+Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND ISC DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL ISC BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+```
+
+</details>
+
 ### MIT License (`MIT`)
 
 Used by:
@@ -9155,7 +9187,7 @@ pub use prost;
 
 Used by:
 
-- `brotli` 8.0.4 — <https://github.com/dropbox/rust-brotli>
+- `brotli` 9.1.3 — <https://github.com/dropbox/rust-brotli>
 
 <details>
 <summary>Full license text</summary>
@@ -9315,6 +9347,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 Used by:
 
 - `redox_syscall` 0.5.18 — <https://gitlab.redox-os.org/redox-os/syscall>
+- `redox_syscall` 0.9.5 — <https://gitlab.redox-os.org/redox-os/kernel>
 
 <details>
 <summary>Full license text</summary>
@@ -9947,7 +9980,7 @@ THE SOFTWARE.
 
 Used by:
 
-- `atoi` 2.0.0 — <https://github.com/pacman82/atoi-rs>
+- `atoi` 3.1.1 — <https://github.com/pacman82/atoi-rs>
 
 <details>
 <summary>Full license text</summary>
@@ -9956,6 +9989,42 @@ Used by:
 MIT License
 
 Copyright (c) 2017 
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+```
+
+</details>
+
+### MIT License (`MIT`)
+
+Used by:
+
+- `fs_extra` 1.3.0 — <https://github.com/webdesus/fs_extra>
+
+<details>
+<summary>Full license text</summary>
+
+```text
+MIT License
+
+Copyright (c) 2017 Denis Kurilenko
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -10057,7 +10126,7 @@ SOFTWARE.
 
 Used by:
 
-- `comfy-table` 7.2.2 — <https://github.com/nukesor/comfy-table>
+- `comfy-table` 8.0.1 — <https://github.com/nukesor/comfy-table>
 
 <details>
 <summary>Full license text</summary>
@@ -10208,7 +10277,31 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- `arrow-array` 59.3.3 — <https://github.com/apache/arrow-rs>
+- `cfg_aliases` 0.2.1 — <https://github.com/katharostech/cfg_aliases>
+
+<details>
+<summary>Full license text</summary>
+
+```text
+MIT License
+
+Copyright (c) 2020 Katharos Technology
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+```
+
+</details>
+
+### MIT License (`MIT`)
+
+Used by:
+
+- `arrow-array` 60.2.0 — <https://github.com/apache/arrow-rs>
 
 <details>
 <summary>Full license text</summary>
@@ -10351,7 +10444,7 @@ SOFTWARE.
 
 Used by:
 
-- `brotli-decompressor` 5.0.3 — <https://github.com/dropbox/rust-brotli-decompressor>
+- `brotli-decompressor` 6.4.1 — <https://github.com/dropbox/rust-brotli-decompressor>
 - `libm` 0.2.16 — <https://github.com/rust-lang/compiler-builtins>
 - `parse-zoneinfo` 0.3.1 — <https://github.com/chronotope/chrono-tz>
 
@@ -10498,6 +10591,41 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
+- `spin` 0.10.1 — <https://github.com/mvdnes/spin-rs.git>
+
+<details>
+<summary>Full license text</summary>
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2014 Mathijs van de Nes
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+</details>
+
+### MIT License (`MIT`)
+
+Used by:
+
 - `phf` 0.11.3 — <https://github.com/rust-phf/rust-phf>
 - `phf` 0.12.1 — <https://github.com/rust-phf/rust-phf>
 - `phf_codegen` 0.11.3 — <https://github.com/rust-phf/rust-phf>
@@ -10553,6 +10681,42 @@ Used by:
 The MIT License (MIT)
 
 Copyright (c) 2015 Andrew Gallant
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+```
+
+</details>
+
+### MIT License (`MIT`)
+
+Used by:
+
+- `nix` 0.31.3 — <https://github.com/nix-rust/nix>
+
+<details>
+<summary>Full license text</summary>
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2015 Carl Lerche + nix-rust Authors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -10737,6 +10901,43 @@ The MIT License (MIT)
 
 Copyright (c) 2015-2020 Julien Cretin
 Copyright (c) 2017-2020 Google Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+```
+
+</details>
+
+### MIT License (`MIT`)
+
+Used by:
+
+- `aws-lc-sys` 0.47.0 — <https://github.com/aws/aws-lc-rs>
+
+<details>
+<summary>Full license text</summary>
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2015-2020 the fiat-crypto authors (see
+https://github.com/mit-plv/fiat-crypto/blob/master/AUTHORS).
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -10980,7 +11181,7 @@ SOFTWARE.
 
 Used by:
 
-- `quick-xml` 0.39.4 — <https://github.com/tafia/quick-xml>
+- `quick-xml` 0.41.0 — <https://github.com/tafia/quick-xml>
 
 <details>
 <summary>Full license text</summary>

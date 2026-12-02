@@ -10,7 +10,7 @@
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/13499/badge)](https://www.bestpractices.dev/projects/13499)
 [![Release](https://img.shields.io/github/v/release/jensholdgaard/ourios?filter=v*)](https://github.com/jensholdgaard/ourios/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Rust: stable](https://img.shields.io/badge/rust-stable%20%C2%B7%20MSRV%201.94-orange.svg)](rust-toolchain.toml)
+[![Rust: stable](https://img.shields.io/badge/rust-stable%20%C2%B7%20MSRV%201.95-orange.svg)](rust-toolchain.toml)
 [![Docs: mdBook](https://img.shields.io/badge/docs-mdBook-brightgreen.svg)](https://jensholdgaard.github.io/ourios/)
 [![Artifact Hub](https://img.shields.io/endpoint?url=https%3A%2F%2Fartifacthub.io%2Fbadge%2Frepository%2Fourios)](https://artifacthub.io/packages/search?repo=ourios)
 

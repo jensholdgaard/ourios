@@ -29,10 +29,10 @@ ourios-querier = { path = "../crates/ourios-querier", features = ["fuzzing"] }
 # `audit_events_to_batch`; these write that batch to Parquet bytes and hand
 # them back to `AuditReader::open_bytes`. The versions ourios-parquet uses.
 bytes = { version = "1", default-features = false }
-parquet = { version = "59", default-features = false, features = ["arrow"] }
+parquet = { version = "60", default-features = false, features = ["arrow"] }
 # `artifact_decode` compresses its input into a template-map frame, so the
 # fuzzer can mutate the JSON body behind the zstd layer; the querier's zstd.
-zstd = "0.13"
+zstd = "0.14"
 # Installs the OTel metrics provider when the standard OTLP env points at an
 # OTLP/HTTP endpoint (`common/telemetry.rs`, which every target includes by
 # path, so the package keeps no library API per RFC 0015 §3.1).

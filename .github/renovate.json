@@ -73,26 +73,6 @@
         "cargo"
       ],
       "matchPackageNames": [
-        "zstd"
-      ],
-      "allowedVersions": "<0.14.0",
-      "description": "Hold zstd at 0.13.x. The direct zstd dependency in ourios-bench and ourios-querier exists to share the copy parquet already pulls in (see their Cargo.toml comments), and parquet 59 pins zstd ^0.13. A standalone bump to 0.14 resolves, but only by adding a second zstd and zstd-safe to the tree, the opposite of why the dependency is declared (Renovate PR #776). Lift together with the parquet that requires zstd 0.14."
-    },
-    {
-      "matchManagers": [
-        "cargo"
-      ],
-      "matchPackageNames": [
-        "object_store"
-      ],
-      "allowedVersions": "<0.14.0",
-      "description": "Hold object_store at 0.13.x. DataFusion 55 still pins object_store ^0.13.2, and ourios-querier hands ourios-parquet's Store::object_store() to DataFusion's register_object_store (RFC 0013 \u00a72.2), so the two crates must share one object_store version. Bumping to 0.14 splits the Arc<dyn ObjectStore> type at that boundary and breaks the build. This is RFC 0021 phase 2b (epic #314): lift when a released DataFusion accepts object_store 0.14. The DataFusion 55 upgrade did not open it."
-    },
-    {
-      "matchManagers": [
-        "cargo"
-      ],
-      "matchPackageNames": [
         "reqwest"
       ],
       "allowedVersions": "<0.13.0",

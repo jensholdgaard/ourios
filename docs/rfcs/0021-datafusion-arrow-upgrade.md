@@ -1,7 +1,7 @@
 ---
 rfc: 0021
 title: Coordinated DataFusion / Arrow upgrade — phased behind upstream
-status: green
+status: red
 author: Jens Holdgaard Pedersen <jens@holdgaard.org>
 drafting-assistance: Claude
 created: 2026-07-03
@@ -10,6 +10,15 @@ superseded-by: —
 ---
 
 # RFC 0021 — Coordinated DataFusion / Arrow upgrade, phased behind upstream
+
+> **Status: `red` (2026-12-02) — phase 2b opened.** DataFusion 56.0.0
+> is on crates.io and accepts object_store 0.14 (it ships on
+> arrow/parquet 60 and object_store 0.14.2, which brings quick-xml
+> 0.41.0). That fires §3.2b's trigger, so RFC0021.7 and RFC0021.9's
+> phase-2b half move from §5b into §5 as red stubs, with maintainer
+> sign-off. The bump itself is #846. Statistics collection stays off
+> (§3.2c): DataFusion 56 fixes neither #26490 nor #27415. The banner
+> below is the phase-2a history.
 
 > **Status: `green` (2026-08-29) — phase 2a complete; phase 2b still
 > upstream-gated.** DataFusion 55.0.0 shipped and fired this RFC's own
@@ -242,10 +251,11 @@ which pin the setting itself and would otherwise fail by construction.
 
 Scenario RFC0021.10 is the criterion. The status stays `green`.
 
-### 3.2b Phase 2b — object_store ≥ 0.14 (still upstream-gated)
+### 3.2b Phase 2b — object_store ≥ 0.14 (opened 2026-12-02)
 
-DataFusion 55 still pins `object_store ^0.13.2`, so this half did not
-open. Trigger unchanged: a released DataFusion that accepts
+DataFusion 56.0.0 fired this trigger (header). Before it, DataFusion
+55 still pinned `object_store ^0.13.2`, so this half did not open.
+The trigger was: a released DataFusion that accepts
 object_store 0.14. Scope, known today:
 
 - `object_store` 0.13 → 0.14+ API churn concentrated in
@@ -292,12 +302,17 @@ DataFusion 54 carries arrow 58 — reintroducing the dual-arrow split
 ## 5. Acceptance criteria
 
 Scenario ids `RFC0021.<m>`. Phase 1 = `.1`–`.6`; phase 2a = `.8` and
-the deny half of `.9`. **This section lists only criteria whose
-trigger has fired** — `green` means all of them pass, per
-`docs/rfcs/README.md`. Phase 2b's criteria live in §5b below and are
-**inactive**: they enter this ledger (as red stubs, moving the RFC
-back to `red`) the day a released DataFusion accepts object_store
-≥ 0.14, and not before.
+the deny half of `.9`; phase 2b = `.7` and the quick-xml half of `.9`.
+**This section lists only criteria whose trigger has fired** — `green`
+means all of them pass, per `docs/rfcs/README.md`. Phase 2b's trigger
+fired with DataFusion 56.0.0, so its criteria are listed here as red
+stubs (§5b records the activation).
+
+> **Status note (2026-12-02):** phase 2b's trigger fired with
+> DataFusion 56.0.0. RFC0021.7 and RFC0021.9's phase-2b half are now
+> listed below as red stubs; they turn green when #846's CI passes
+> the localstack CAS suites and `cargo deny check` with the quick-xml
+> ignores removed.
 
 > **Status note (2026-08-29):** phase 1 discharged 2026-07-03 (#339,
 > #340; indicative B1/B2 ci-runner run on #340). Phase 2a discharged
@@ -312,7 +327,8 @@ back to `red`) the day a released DataFusion accepts object_store
 > Then exactly one arrow major and exactly one `datafusion` version
 > are present, with floors arrow ≥ 59 / DataFusion ≥ 55 (a downgrade
 > that would drag `thrift` back fails), and the workspace builds with
-> the pinned MSRV (1.94).
+> the pinned MSRV (1.94 through phase 2a; 1.95 from phase 2b, which
+> DataFusion 56 requires).
 
 > **Scenario RFC0021.2 — old files read identically (§3.5).**
 > Given Parquet files written by the pre-upgrade writer (committed
@@ -371,25 +387,27 @@ back to `red`) the day a released DataFusion accepts object_store
 > When `cargo deny check` runs,
 > Then it passes (it does, and the dead RUSTSEC-2024-0436 `paste`
 > ignore was removed). The quick-xml half of this criterion is phase
-> 2b's — see §5b.
+> 2b's, below.
 
-### 5b. Phase 2b criteria (inactive — trigger not fired)
-
-These activate, as red stubs in §5, when a released DataFusion accepts
-object_store ≥ 0.14 (epic #314). Until then they are forward
-declarations, not acceptance criteria, and do not count against the
-status.
-
-> **Scenario RFC0021.7 — CAS survives object_store 0.14.**
+> **Scenario RFC0021.7 (phase 2b — red) — CAS survives object_store 0.14.**
 > Given the object_store bump,
 > When the RFC0013.3/.4 conditional-PUT localstack suites run,
 > Then concurrent-sweep publish semantics are preserved.
+> Stub: `rfc0021_7_cas_survives_object_store_0_14`, pointing at the
+> RFC0013.3/.4 suites.
 
-> **Scenario RFC0021.9 (phase 2b half) — quick-xml ignores retired.**
+> **Scenario RFC0021.9 (phase 2b half — red) — quick-xml ignores retired.**
 > Given the object_store ≥ 0.14 transitive set,
 > When `cargo deny check` runs with the renovate hold lifted (#313),
 > Then it passes with the quick-xml ignores removed iff object_store
 > pins quick-xml ≥ 0.41.
+> Stub: `rfc0021_9_quick_xml_ignores_are_retired`.
+
+### 5b. Phase 2b criteria (activated 2026-12-02)
+
+These were forward declarations until a released DataFusion accepted
+object_store ≥ 0.14. DataFusion 56.0.0 did, and both now live in §5 as
+RFC0021.7 and RFC0021.9's phase-2b half.
 
 ## 6. Testing strategy
 
@@ -437,3 +455,5 @@ one artefact and changes no test semantics:
   §3.5 (schema migration), §6.1 (MSRV), §6.2 (tests are
   specifications).
 - deny.toml RUSTSEC-2026-0194/0195 ignore block (removal condition).
+- DataFusion 56.0.0 on crates.io, the phase 2b trigger; #846,
+  the bump.

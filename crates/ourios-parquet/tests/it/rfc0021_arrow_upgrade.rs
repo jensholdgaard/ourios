@@ -2,9 +2,9 @@
 //!
 //! Scenario ids (RFC0021.1–.6, phase 1) are pinned here so the RFC → test
 //! mapping is greppable from `red` on (per `docs/verification.md` §2.3).
-//! Phase-2 scenarios (`.7`–`.9`) are upstream-gated (RFC 0021 §5) and get
-//! their stubs only when a released `DataFusion` carries `object_store` ≥ 0.14 /
-//! `parquet` 59.
+//! Phase-2 scenarios (`.7`–`.9`) were upstream-gated (RFC 0021 §5b); phase
+//! 2a's `.8` is live, and phase 2b's `.7` and `.9` half are red stubs from
+//! `DataFusion` 56.0.0, the release that accepts `object_store` 0.14.
 //!
 //! Two things here are **live from red**, not stubs:
 //!
@@ -196,11 +196,7 @@ fn rfc0021_2_pre_upgrade_fixture_reads_identically() {
 /// security posture depends on is asserted separately below.
 #[test]
 fn rfc0021_1_one_arrow_major_and_one_datafusion() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(std::path::Path::parent)
-        .expect("workspace root is two levels above CARGO_MANIFEST_DIR");
-    let lock = std::fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock");
+    let lock = workspace_file("Cargo.lock");
 
     let mut arrow_majors = std::collections::BTreeSet::new();
     let mut datafusion_versions = Vec::new();
@@ -256,8 +252,7 @@ fn rfc0021_1_one_arrow_major_and_one_datafusion() {
     // The MSRV half of the criterion: same floor semantics as above — a
     // deliberate raise passes, an accidental downgrade (which the
     // DataFusion 55 floor requires 1.94 for) fails.
-    let manifest =
-        std::fs::read_to_string(root.join("Cargo.toml")).expect("read workspace Cargo.toml");
+    let manifest = workspace_file("Cargo.toml");
     let msrv = manifest
         .lines()
         .find_map(|l| {
@@ -290,11 +285,7 @@ fn rfc0021_1_one_arrow_major_and_one_datafusion() {
 /// in a Dependabot alert weeks later.
 #[test]
 fn rfc0021_8_thrift_is_absent_from_the_lockfile() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(std::path::Path::parent)
-        .expect("workspace root is two levels above CARGO_MANIFEST_DIR");
-    let lock = std::fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock");
+    let lock = workspace_file("Cargo.lock");
     assert!(
         !lock.contains("name = \"thrift\""),
         "thrift must stay out of the lockfile (GHSA-2f9f-gq7v-9h6m, #295)"
@@ -415,3 +406,68 @@ fn rfc0021_5_pruning_gates_hold() {}
 #[test]
 #[ignore = "RFC0021.6 discharged — CI is the oracle: the complete suite (incl. s3-integration + live-check) is green on main with phase 1 merged (#339/#340)"]
 fn rfc0021_6_full_gate_green() {}
+
+/// Scenario RFC0021.7 — CAS survives `object_store` 0.14.
+/// See `docs/rfcs/0021-datafusion-arrow-upgrade.md` §5.
+#[test]
+#[ignore = "RFC0021.7 red — discharged when the RFC0013.3/.4 localstack CAS suites pass on object_store 0.14; this marker then points at that oracle"]
+fn rfc0021_7_cas_survives_object_store_0_14() {
+    todo!("RFC0021.7: the RFC0013.3/.4 localstack suites on object_store 0.14")
+}
+
+/// Scenario RFC0021.9 (phase 2b half) — quick-xml ignores retired.
+/// See `docs/rfcs/0021-datafusion-arrow-upgrade.md` §5.
+///
+/// Every quick-xml in both the root and the fuzz lockfile is at least 0.41,
+/// and neither `deny.toml` nor either `osv-scanner.toml` still ignores
+/// RUSTSEC-2026-0194/0195.
+#[test]
+#[ignore = "RFC0021.9 phase 2b red — passes once object_store 0.14 brings quick-xml 0.41 and the ignores are removed"]
+fn rfc0021_9_quick_xml_ignores_are_retired() {
+    for lockfile in ["Cargo.lock", "fuzz/Cargo.lock"] {
+        let lock = workspace_file(lockfile);
+        let versions = locked_versions(&lock, "quick-xml");
+        assert!(!versions.is_empty(), "{lockfile} locks quick-xml");
+        let stale: Vec<&&str> = versions.iter().filter(|v| minor(v) < 41).collect();
+        assert!(
+            stale.is_empty(),
+            "{lockfile}: quick-xml {stale:?} below 0.41"
+        );
+    }
+    for file in ["deny.toml", "osv-scanner.toml", "fuzz/osv-scanner.toml"] {
+        let text = workspace_file(file);
+        let kept: Vec<&str> = ["RUSTSEC-2026-0194", "RUSTSEC-2026-0195"]
+            .into_iter()
+            .filter(|id| text.contains(id))
+            .collect();
+        assert!(kept.is_empty(), "{file} still ignores {kept:?}");
+    }
+}
+
+/// The contents of `file`, relative to the workspace root.
+fn workspace_file(file: &str) -> String {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root is two levels above CARGO_MANIFEST_DIR");
+    std::fs::read_to_string(root.join(file)).expect(file)
+}
+
+/// Every version of the package `name` that `lock` pins.
+fn locked_versions<'a>(lock: &'a str, name: &str) -> Vec<&'a str> {
+    let header = format!("name = \"{name}\"");
+    lock.split("[[package]]")
+        .filter(|package| package.lines().any(|l| l == header))
+        .filter_map(|package| package.lines().find_map(|l| l.strip_prefix("version = ")))
+        .map(|version| version.trim_matches('"'))
+        .collect()
+}
+
+/// The minor component of a `0.x.y` version.
+fn minor(version: &str) -> u32 {
+    version
+        .split('.')
+        .nth(1)
+        .and_then(|m| m.parse().ok())
+        .expect("a 0.x version")
+}

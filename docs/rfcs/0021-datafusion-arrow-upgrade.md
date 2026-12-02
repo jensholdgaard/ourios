@@ -302,12 +302,11 @@ DataFusion 54 carries arrow 58 — reintroducing the dual-arrow split
 ## 5. Acceptance criteria
 
 Scenario ids `RFC0021.<m>`. Phase 1 = `.1`–`.6`; phase 2a = `.8` and
-the deny half of `.9`. **This section lists only criteria whose
-trigger has fired** — `green` means all of them pass, per
-`docs/rfcs/README.md`. Phase 2b's criteria live in §5b below and are
-**inactive**: they enter this ledger (as red stubs, moving the RFC
-back to `red`) the day a released DataFusion accepts object_store
-≥ 0.14, and not before.
+the deny half of `.9`; phase 2b = `.7` and the quick-xml half of `.9`.
+**This section lists only criteria whose trigger has fired** — `green`
+means all of them pass, per `docs/rfcs/README.md`. Phase 2b's trigger
+fired with DataFusion 56.0.0, so its criteria are listed here as red
+stubs (§5b records the activation).
 
 > **Status note (2026-12-02):** phase 2b's trigger fired with
 > DataFusion 56.0.0. RFC0021.7 and RFC0021.9's phase-2b half are now
@@ -328,7 +327,8 @@ back to `red`) the day a released DataFusion accepts object_store
 > Then exactly one arrow major and exactly one `datafusion` version
 > are present, with floors arrow ≥ 59 / DataFusion ≥ 55 (a downgrade
 > that would drag `thrift` back fails), and the workspace builds with
-> the pinned MSRV (1.94).
+> the pinned MSRV (1.94 through phase 2a; 1.95 from phase 2b, which
+> DataFusion 56 requires).
 
 > **Scenario RFC0021.2 — old files read identically (§3.5).**
 > Given Parquet files written by the pre-upgrade writer (committed
@@ -393,12 +393,15 @@ back to `red`) the day a released DataFusion accepts object_store
 > Given the object_store bump,
 > When the RFC0013.3/.4 conditional-PUT localstack suites run,
 > Then concurrent-sweep publish semantics are preserved.
+> Stub: `rfc0021_7_cas_survives_object_store_0_14`, pointing at the
+> RFC0013.3/.4 suites.
 
 > **Scenario RFC0021.9 (phase 2b half — red) — quick-xml ignores retired.**
 > Given the object_store ≥ 0.14 transitive set,
 > When `cargo deny check` runs with the renovate hold lifted (#313),
 > Then it passes with the quick-xml ignores removed iff object_store
 > pins quick-xml ≥ 0.41.
+> Stub: `rfc0021_9_quick_xml_ignores_are_retired`.
 
 ### 5b. Phase 2b criteria (activated 2026-12-02)
 

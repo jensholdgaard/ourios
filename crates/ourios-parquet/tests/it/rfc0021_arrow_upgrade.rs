@@ -2,9 +2,9 @@
 //!
 //! Scenario ids (RFC0021.1–.6, phase 1) are pinned here so the RFC → test
 //! mapping is greppable from `red` on (per `docs/verification.md` §2.3).
-//! Phase-2 scenarios (`.7`–`.9`) are upstream-gated (RFC 0021 §5) and get
-//! their stubs only when a released `DataFusion` carries `object_store` ≥ 0.14 /
-//! `parquet` 59.
+//! Phase-2 scenarios (`.7`–`.9`) were upstream-gated (RFC 0021 §5b); phase
+//! 2a's `.8` is live, and phase 2b's `.7` and `.9` half are red stubs from
+//! `DataFusion` 56.0.0, the release that accepts `object_store` 0.14.
 //!
 //! Two things here are **live from red**, not stubs:
 //!
@@ -415,3 +415,49 @@ fn rfc0021_5_pruning_gates_hold() {}
 #[test]
 #[ignore = "RFC0021.6 discharged — CI is the oracle: the complete suite (incl. s3-integration + live-check) is green on main with phase 1 merged (#339/#340)"]
 fn rfc0021_6_full_gate_green() {}
+
+/// Scenario RFC0021.7 — CAS survives `object_store` 0.14.
+/// See `docs/rfcs/0021-datafusion-arrow-upgrade.md` §5.
+#[test]
+#[ignore = "RFC0021.7 red — discharged when the RFC0013.3/.4 localstack CAS suites pass on object_store 0.14; this marker then points at that oracle"]
+fn rfc0021_7_cas_survives_object_store_0_14() {
+    todo!("RFC0021.7: the RFC0013.3/.4 localstack suites on object_store 0.14")
+}
+
+/// Scenario RFC0021.9 (phase 2b half) — quick-xml ignores retired.
+/// See `docs/rfcs/0021-datafusion-arrow-upgrade.md` §5.
+///
+/// Every locked quick-xml is at least 0.41, and neither `deny.toml` nor
+/// either `osv-scanner.toml` still ignores RUSTSEC-2026-0194/0195.
+#[test]
+#[ignore = "RFC0021.9 phase 2b red — passes once object_store 0.14 brings quick-xml 0.41 and the ignores are removed"]
+fn rfc0021_9_quick_xml_ignores_are_retired() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root is two levels above CARGO_MANIFEST_DIR");
+    let read = |file: &str| std::fs::read_to_string(root.join(file)).expect(file);
+
+    let lock = read("Cargo.lock");
+    let quick_xml: Vec<&str> = lock
+        .split("[[package]]")
+        .filter(|package| package.contains("name = \"quick-xml\""))
+        .filter_map(|package| package.lines().find_map(|l| l.strip_prefix("version = ")))
+        .collect();
+    assert!(!quick_xml.is_empty(), "quick-xml is locked");
+    for version in &quick_xml {
+        let minor: u32 = version
+            .trim_matches('"')
+            .split('.')
+            .nth(1)
+            .and_then(|m| m.parse().ok())
+            .expect("a 0.x version");
+        assert!(minor >= 41, "quick-xml {version} is below 0.41");
+    }
+    for file in ["deny.toml", "osv-scanner.toml", "fuzz/osv-scanner.toml"] {
+        let text = read(file);
+        for id in ["RUSTSEC-2026-0194", "RUSTSEC-2026-0195"] {
+            assert!(!text.contains(id), "{file} still ignores {id}");
+        }
+    }
+}

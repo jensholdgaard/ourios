@@ -313,8 +313,8 @@ Scenario ids `RFC0021.<m>`. Phase 1 = `.1`–`.6`; phase 2a = `.8` and
 the deny half of `.9`; phase 2b = `.7` and the quick-xml half of `.9`.
 **This section lists only criteria whose trigger has fired** — `green`
 means all of them pass, per `docs/rfcs/README.md`. Phase 2b's trigger
-fired with DataFusion 56.0.0, so its criteria are listed here as red
-stubs (§5b records the activation).
+fired with DataFusion 56.0.0; its criteria were added here as red
+stubs (§5b records the activation) and #846 turned them green.
 
 > **Status note (2026-12-02, green):** #846 discharged phase 2b.
 > RFC0021.7 and RFC0021.9's phase-2b half both pass, so every
@@ -413,7 +413,10 @@ stubs (§5b records the activation).
 > When `cargo deny check` runs with the renovate hold lifted (#313),
 > Then it passes with the quick-xml ignores removed iff object_store
 > pins quick-xml ≥ 0.41.
-> Asserted by `rfc0021_9_quick_xml_ignores_are_retired`.
+> Two checks cover it: `rfc0021_9_quick_xml_ignores_are_retired`
+> asserts quick-xml ≥ 0.41 in both lockfiles and no RUSTSEC-2026-0194/0195
+> ignore left, and CI's `cargo deny` job runs `cargo deny check` on the
+> result.
 
 ### 5b. Phase 2b criteria (activated 2026-12-02)
 

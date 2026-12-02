@@ -19,4 +19,7 @@ pub mod auth;
 pub mod config;
 mod mcp;
 pub mod querier;
+#[cfg(test)]
+mod querier_tail_tests;
+pub mod tail_source;
 mod visibility;

@@ -235,7 +235,7 @@ receiver:
       listen_addr: 0.0.0.0:4320                 # the peer listener
       peers: "${env:OURIOS_RECEIVER_WAL_PEERS}"           # voting replicas: id=host:port,…
       tail_peers: "${env:OURIOS_RECEIVER_WAL_TAIL_PEERS}" # tail pool: id=host:port,… (B24)
-      groups: 16
+      groups: 16                                # 1 to 256
       replication_factor: 3                     # voters per group: 3 or 5
       tail_replicas: 1                          # learners per group from the tail pool, ≥ 1
       tail_clients: "${env:OURIOS_RECEIVER_WAL_TAIL_CLIENTS}" # querier certificate identities allowed to call Tail
@@ -251,7 +251,10 @@ bare env under `OURIOS_RECEIVER_WAL_*`. A node is a voter if its
 never both, so no id appears in both lists; each list is a
 comma-separated `id=host:port` string, so one `${env:…}` carries it.
 The peer port defaults to 4320, beside OTLP's 4317 and 4318 and the
-querier's 4319. `replication_factor` is 3 or 5 and at most `peers`; its
+querier's 4319. `groups` is `1..=256`: every start walks all of them,
+so a ceiling makes a mistyped count fail naming the field rather than
+stall the start, and 256 is sixteen times the default and twice the 128
+groups §4.7 failed over (#1351). `replication_factor` is 3 or 5 and at most `peers`; its
 majority is the write quorum (B1), so the durability floor is derived,
 not set (an even factor would add a copy without raising the floor, and
 1 is the local backend). `tail_replicas` is `1..=tail_peers`: one tail
@@ -280,6 +283,57 @@ group on the node, and may change at any time; nodes may differ, though
 a cluster normally sets them alike. The metrics that tune them are the
 group's leadership changes and term (§6.9): elections without a node
 failure mean the timings are too tight for the disk.
+
+A querier reads the tail (§6.7) under its own section:
+
+```yaml
+querier:
+  tail:
+    tail_peers: "${env:OURIOS_QUERIER_TAIL_PEERS}" # the tail pool: id=host:port,…
+    tls: { ... }                                   # client mTLS; RFC 0030's TlsSection leaves
+```
+
+The querier takes the voting layout (`peers`, `groups`,
+`replication_factor`) from the store's `wal/replicated/cluster.json`
+(§6.1), not from its own configuration, so its view of which group a
+tenant is in and which voters a group has cannot drift from the
+receivers'. It reads `tail_peers` from its own configuration because the
+tail pool is not recorded in the store, and it needs no `tail_replicas`:
+it finds a group's hosts by asking the tail peers in the group's
+rendezvous order (§6.1), keeps the hosts it has found, and spreads its
+`Tail` calls across them (§6.7, B24). A peer that answers that it does
+not host the group, as one left in a stale `tail_peers` during a
+tail-pool change does, is dropped from those hosts and the next peer in
+rendezvous order is asked. `tail_peers` has the receiver's format and
+may differ from it during such a change. `tls` holds the querier's client certificate, whose identity (a
+URI or DNS subject alternative name) a tail replica checks against its
+`tail_clients` (§6.8), and the CA it verifies the tail replicas
+against. Every leaf is `${env:VAR}`-substitutable, with bare env under
+`OURIOS_QUERIER_TAIL_*`. Classification under RFC 0004: `tail_peers`
+may change at any time; `tls` is credentials.
+
+The querier's store credentials grant read-only access to
+`wal/replicated/`: reading `cluster.json`, every group's `formed.json`
+and every log's `checkpoint.json`, and listing that prefix, so it can
+tell an absent object from one it may not read. A read the store denies
+is an error, never an absent layout. The layout is fixed at first start
+and a group's formation for its log's life (§6.1), so the querier keeps
+both once read; during a store outage it uses what it kept, and the
+checkpoint comes from the tail replica (§6.7). A querier that has not
+read them yet reports every group's tail unavailable (B17) until the
+store returns.
+
+A querier without `querier.tail` reads no tail. One whose store holds a
+replicated layout then refuses to start, naming the missing section,
+rather than answer every query without the acknowledged records not yet
+in the store (B14, B17). The layout can appear after the querier
+starts, written by the first replicated receiver (§6.1), and an export
+can be acknowledged right after, so a querier without the section
+checks again that no layout exists before every query it answers,
+caching no absence: one small read per query, which a cached absence
+would trade for a window in which an acknowledged record is silently
+missing. Once the layout appears, every query fails naming the missing
+section, until the querier restarts with it.
 
 ## 4. Background — the Rust replication ecosystem
 
@@ -616,8 +670,8 @@ the mass-failover time and vote-log batching as tuning signals.
 > - **Given** `receiver.wal.backend` unset, `local`, and `replicated`
 >   with every field set, and then `replicated` without `peers`, with a
 >   `node_id` in neither `peers` nor `tail_peers`, with
->   `replication_factor` 4 or above `peers`, with `tail_replicas` 0, and
->   without `tls`
+>   `replication_factor` 4 or above `peers`, with `tail_replicas` 0, with
+>   `groups` above 256, and without `tls`
 > - **When** the server resolves its config and starts
 > - **Then** the first three start (local, local, replicated), and each
 >   of the rest fails startup with an error naming the field
@@ -1140,6 +1194,36 @@ the mass-failover time and vote-log batching as tuning signals.
 >   that matches at least one row, exactly those rows less the ones it
 >   matched
 
+> **Scenario RFC0065.34 — a transient rotation fault does not stop a replica (B4)**
+> - **Given** a group's log whose WAL rotation fails once with
+>   `RotationRetrying`
+> - **When** the replica appends entries across the rotation
+> - **Then** each write's callback reports success only after its
+>   frames are synced, the entries read back in order, and nothing is
+>   counted on `ourios.wal.replication.stops`
+> - **And** a rotation fault that exhausts RFC 0052's budget stops the
+>   replica, counted once, as any other write fault does
+
+> **Scenario RFC0065.35 — a querier finds the tail from the store's layout (B14, B17)**
+> - **Given** a replicated cluster and a querier configured with only
+>   `querier.tail` (`tail_peers` and its client certificate)
+> - **When** it queries a tenant with records acknowledged but not yet
+>   published, while a tail-pool change has left a peer in its
+>   `tail_peers` that does not host the tenant's group
+> - **Then** it finds the group and its voters from the store's
+>   `cluster.json`, the group's cut through its `formed.json` log id, and
+>   returns those records, asking the next tail peer in rendezvous order
+>   when one does not host the group
+> - **And** it spreads its calls across the tail peers it has found
+>   hosting a group, and during a store outage it reads the tail with the
+>   layout and formation it kept
+> - **And** a querier without `querier.tail` over a store holding a
+>   replicated layout refuses to start, naming the missing section; one
+>   started before the layout was written fails its queries naming the
+>   section once the layout appears
+> - **And** a layout or formation read the store denies fails the query,
+>   rather than being read as no layout
+
 ## 6. Proposed design
 
 > **`openraft` is the design (§4.3, §4.4).** §6.2–§6.4 below
@@ -1457,6 +1541,19 @@ Each group has one object, `<bucket>/wal/replicated/groups/<g>/state.json`:
 - **Corruption (B4).** A replica whose group WAL fails RFC 0008's CRC
   checks leaves `in_sync` (if leader, it stops leading), discards that
   group's log, and catches up from an in-sync member.
+- **A write fault on a group's log.** A failed append or sync on a
+  group's WAL stops that replica in the group until the node restarts,
+  counted on `ourios.wal.replication.stops`, except a **transient
+  rotation fault**: an append or sync that reports RFC 0052 §3.3's
+  `RotationRetrying`. The group's writer retries that inside itself,
+  after a short backoff, resuming at the frame that failed, before it
+  reports the write to `openraft`, because `openraft` treats a storage
+  error as fatal for the group. Nothing is acknowledged while it
+  retries: the write's callback fires only once its frames are synced.
+  RFC 0052's budget bounds the retries, and a fault that exhausts it
+  (`RotationTerminal`), or any other error, stops the replica as above.
+  So a brief rotation fault, such as a short `ENOSPC`, delays one
+  replica's writes instead of taking it out of the group (#1265).
 
 ### 6.5 Mining, checkpoints and recovery
 
@@ -2260,7 +2357,10 @@ never count toward an ack (learners, under §4.3's shape).
   its last refreshed map and alias state (RFC 0060) for nothing but
   aliases, since the Parquet it would apply to is reported
   unavailable.
-- **The querier's read**, per group the query's tenant is in:
+- **The querier's read**, per group the query's tenant is in, the group
+  taken from the store's voting layout (§3.8) and its log id from the
+  group's `formed.json` (§6.1), which names the log whose
+  `checkpoint.json` holds the group's cut:
   1. read the group's checkpoint `c`;
   2. list the tenant's Parquet files as today (`file_set.rs`);
   3. call `Tail` on any tail replica of the group with `from = c`; it
@@ -2631,7 +2731,7 @@ signal that tunes it:
 |---|---|---|
 | Backlog limit (B25) | 90 % of the WAL volume, sized for 24 h | backlog bytes and age per group, time to the 50 % alert in real outages |
 | Catch-up rate (B26) | ≥ 2× the sized ingest rate | flush throughput against ingest throughput per group, measured drain times |
-| Groups | 16 (about 0.06 cores of heartbeats; §4.6) | per-group CPU, memory and heartbeat cost; ingest skew across groups |
+| Groups | 16 (about 0.06 cores of heartbeats; §4.6), at most 256 | per-group CPU, memory and heartbeat cost; ingest skew across groups |
 | `tail_replicas` | 1 | tail call latency and saturation per tail replica |
 | Tail memory before local Parquet | the record sink's size and age triggers | tail replica memory, local file count and query bytes read |
 | Tail volume | 2 × 24 h of the stated ingest rate (a node hosting every group); alerts at 50 % and 80 % | groups hosted and tail WAL and cache bytes per node during real outages |
@@ -2772,6 +2872,11 @@ from rows.
 - RFC0065.16: the existing suites, unchanged.
 - RFC0065.33: compaction and erasure tests in `ourios-parquet` beside
   RFC0009.2's, on files written with and without the ingest columns.
+- RFC0065.34: group-log tests beside the storage telemetry tests,
+  arming RFC 0052's rotation fault injection on the group's WAL.
+- RFC0065.35: a querier configuration test in `ourios-server` beside the
+  replicated configuration tests, and a served-binary read through a
+  querier holding only `querier.tail`, with one stale tail peer.
 - RFC0065.31's lock arms (two replicated starts, a crashed
   bootstrapper, a deletion with groups holding blocks): the in-process
   cluster on the in-memory store, with failpoints between the lock,

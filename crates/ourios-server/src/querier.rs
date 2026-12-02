@@ -19,6 +19,7 @@
 //! bind a listener, serve it with `ourios_serving::serve::serve_http`,
 //! and expose the bound address + a `shutdown()` future over a `watch` channel.
 
+use crate::tail_source::NoReplicatedLayout;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -105,6 +106,48 @@ pub struct QuerierConfig {
     /// The idle time between background template-map refresh passes
     /// (RFC 0060); `None` runs no refresh task.
     pub template_map_refresh: Option<Duration>,
+    /// The replicated WAL's tail pool and the querier's client
+    /// certificate (`querier.tail`, RFC 0065 §3.8); `None` reads no tail.
+    pub tail: Option<crate::config::wal::QuerierTail>,
+}
+
+/// The query engine `config` describes: its store, promoted attributes and,
+/// with `querier.tail`, the replicated WAL's tail. Without it, a store
+/// holding a replicated WAL refuses the start, and every query checks again
+/// that none has appeared (RFC 0065 §3.8).
+async fn querier_from(config: &QuerierConfig) -> Result<Querier, String> {
+    // Pre-create the local store root (the read paths already treat a missing
+    // dir as empty, so this is not about query correctness): it surfaces a
+    // permission/creation problem at startup rather than later, and matches the
+    // receiver role's bootstrap. An S3 backend needs no such step.
+    if let StoreConfig::Local(root) = &config.store {
+        std::fs::create_dir_all(root)
+            .map_err(|e| format!("create store root {}: {e}", root.display()))?;
+    }
+    let querier = Querier::from_store_config(&config.store)
+        .map_err(|e| format!("build querier store: {e}"))?
+        .with_promoted_attributes(config.promoted.clone());
+    if let Some(tail) = &config.tail {
+        return Ok(querier.with_tail(Arc::new(replicated_tail(&config.store, tail)?)));
+    }
+    let check = NoReplicatedLayout::new(querier_store(&config.store, "querier")?);
+    check.at_start().await?;
+    Ok(querier.with_no_tail_check(Arc::new(check)))
+}
+
+fn querier_store(store: &StoreConfig, section: &str) -> Result<ourios_parquet::Store, String> {
+    Ok(store
+        .open()
+        .map_err(|e| format!("{section}: open store: {e}"))?
+        .with_caller(ourios_parquet::Caller::Querier))
+}
+
+/// The tail reader `tail` configures, over `store`'s replicated layout.
+fn replicated_tail(
+    store: &StoreConfig,
+    tail: &crate::config::wal::QuerierTail,
+) -> Result<crate::tail_source::ReplicatedTail, String> {
+    crate::tail_source::ReplicatedTail::new(querier_store(store, "querier.tail")?, tail)
 }
 
 /// A running querier role: the resolved bound address plus the handle to shut
@@ -171,6 +214,9 @@ pub(crate) struct QuerierMetrics {
     read_size: Histogram<u64>,
     /// `ourios.query.visibility` (RFC 0047 §3.4): queries by two-step branch.
     visibility: Counter<u64>,
+    /// `ourios.reader.cell.undecodable` (RFC 0069 §3.2): stored cells a
+    /// query returned degraded.
+    undecodable: Counter<u64>,
 }
 
 impl QuerierMetrics {
@@ -217,12 +263,18 @@ impl QuerierMetrics {
         ] {
             visibility.add(0, &Self::branch_attrs(branch));
         }
+        let undecodable = meter
+            .u64_counter(semconv::OURIOS_READER_CELL_UNDECODABLE)
+            .with_description(semconv::OURIOS_READER_CELL_UNDECODABLE_DESCRIPTION)
+            .with_unit(semconv::OURIOS_READER_CELL_UNDECODABLE_UNIT)
+            .build();
         Self {
             duration,
             row_groups,
             files,
             read_size,
             visibility,
+            undecodable,
         }
     }
 
@@ -270,9 +322,20 @@ impl QuerierMetrics {
     /// Record a successful logs query. Its bytes include a template-map
     /// acquisition only when this query ran it, so a fold shared by
     /// concurrent queries counts once across them.
-    pub(crate) fn record_logs(&self, elapsed: Duration, result: &QueryResult) {
+    pub(crate) fn record_logs(&self, tenant: &TenantId, elapsed: Duration, result: &QueryResult) {
         let bytes = result.total_bytes_read();
         self.record_ok(QUERY_KIND_LOGS, elapsed, &result.stats, bytes);
+        for (column, cells) in result.stats.undecodable_cells.by_column() {
+            if cells > 0 {
+                self.undecodable.add(
+                    cells,
+                    &[
+                        KeyValue::new(semconv::OURIOS_TENANT, tenant.as_str().to_owned()),
+                        KeyValue::new(semconv::OURIOS_READER_COLUMN_NAME, column),
+                    ],
+                );
+            }
+        }
     }
 
     /// Record a successful drift query.
@@ -384,7 +447,7 @@ pub fn router_with_auth(
 /// Build the router from an already-constructed [`Querier`] — the shared core
 /// of [`router`] (local) and [`serve`] (which builds the querier from the
 /// resolved [`StoreConfig`], so the S3 backend is wired the same way).
-fn router_from_querier(
+pub(crate) fn router_from_querier(
     querier: Querier,
     default_window_nanos: u64,
     auth: AuthResolver,
@@ -429,17 +492,7 @@ fn router_from_querier(
 ///
 /// A `String` describing a store-root creation, bind, or `local_addr` failure.
 pub async fn serve(config: QuerierConfig) -> Result<QuerierHandle, String> {
-    // Pre-create the local store root (the read paths already treat a missing
-    // dir as empty, so this is not about query correctness): it surfaces a
-    // permission/creation problem at startup rather than later, and matches the
-    // receiver role's bootstrap. An S3 backend needs no such step.
-    if let StoreConfig::Local(root) = &config.store {
-        std::fs::create_dir_all(root)
-            .map_err(|e| format!("create store root {}: {e}", root.display()))?;
-    }
-    let querier = Querier::from_store_config(&config.store)
-        .map_err(|e| format!("build querier store: {e}"))?
-        .with_promoted_attributes(config.promoted.clone());
+    let querier = querier_from(&config).await?;
 
     let listener = TcpListener::bind(config.http_addr)
         .await
@@ -602,6 +655,12 @@ async fn handle_query_inner(state: QuerierState, headers: HeaderMap, body: Bytes
         );
     }
 
+    let (body, require_complete) = match completeness(&headers, &body) {
+        Ok(lifted) => lifted,
+        Err(message) => {
+            return reject_bad_request(&state, gate_started, "invalid_query", &message);
+        }
+    };
     let statement = match parse_body(&headers, &body) {
         Ok(statement) => statement,
         Err(message) => {
@@ -628,7 +687,8 @@ async fn handle_query_inner(state: QuerierState, headers: HeaderMap, body: Bytes
     let started = Instant::now();
     match statement {
         Statement::Logs(query) => {
-            run_logs_query(&state, query, &tenant, now, visibility, started).await
+            let options = query_options(visibility, require_complete);
+            run_logs_query(&state, query, &tenant, now, options, started).await
         }
         Statement::Drift(query) => {
             if let Some(rejection) = crate::visibility::require_tenant_wide(visibility.as_ref()) {
@@ -675,6 +735,8 @@ pub(crate) fn query_error_type(error: &ourios_querier::QueryError) -> &'static s
         QueryError::InvalidQuery { .. } => "invalid_query",
         QueryError::Storage { .. } => "storage",
         QueryError::Forbidden { .. } => "permission_denied",
+        // RFC 0065 B17: part of the input unread, completeness required.
+        QueryError::Incomplete { .. } => "incomplete",
         // OpenTelemetry's fallback for an unclassified error class.
         _ => "_OTHER",
     }
@@ -732,22 +794,10 @@ impl TenantHeaderError {
 /// wrapper (unwrapped, then the text grammar) or the structured-IR JSON.
 /// Returns the DSL error's message on failure.
 fn parse_body(headers: &HeaderMap, body: &[u8]) -> Result<Statement, String> {
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| {
-            v.split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-        })
-        .unwrap_or_default();
-
     let text =
         || std::str::from_utf8(body).map_err(|_| "request body is not valid UTF-8".to_owned());
 
-    if content_type == "application/json" {
+    if is_json(headers) {
         let json = text()?;
         // Distinguish the `{"query": "<dsl text>"}` wrapper from the
         // structured-IR JSON by whether the body is that wrapper object.
@@ -759,6 +809,57 @@ fn parse_body(headers: &HeaderMap, body: &[u8]) -> Result<Statement, String> {
     } else {
         // `text/plain` (and the unset / any-other default): the raw statement.
         dsl::parse_statement(text()?).map_err(|e| e.to_string())
+    }
+}
+
+/// Whether the body is `application/json`, by its `Content-Type` alone.
+fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
+}
+
+/// RFC 0065 B17: `require_complete`, a JSON boolean on a JSON object body,
+/// lifted out of it, so the wrapper and the structured-IR parsers see the
+/// body they always have. Absent, or a body of another kind, is `false`.
+fn completeness<'b>(
+    headers: &HeaderMap,
+    body: &'b [u8],
+) -> Result<(std::borrow::Cow<'b, [u8]>, bool), String> {
+    let unchanged = Ok((std::borrow::Cow::Borrowed(body), false));
+    if !is_json(headers) {
+        return unchanged;
+    }
+    let Ok(text) = std::str::from_utf8(body) else {
+        return unchanged;
+    };
+    let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_str(text) else {
+        return unchanged;
+    };
+    match fields.remove("require_complete") {
+        None => unchanged,
+        Some(serde_json::Value::Bool(required)) => serde_json::to_vec(&fields)
+            .map(|rest| (std::borrow::Cow::Owned(rest), required))
+            .map_err(|e| format!("re-encode the query body: {e}")),
+        Some(_) => Err("require_complete must be a JSON boolean".to_owned()),
+    }
+}
+
+/// The engine options for a logs query: the RFC 0047 visibility decision,
+/// and RFC 0065 B17's completeness requirement.
+pub(crate) fn query_options(
+    visibility: Option<ourios_querier::Visibility>,
+    require_complete: bool,
+) -> QueryOptions {
+    let options = visibility.map_or_else(QueryOptions::default, |v| {
+        QueryOptions::default().with_visibility(v)
+    });
+    if require_complete {
+        options.with_require_complete()
+    } else {
+        options
     }
 }
 
@@ -836,6 +937,60 @@ pub(crate) struct LogQueryResponse {
     /// 2026-07-15) — present iff the query carried a `count [by …]` stage.
     #[serde(skip_serializing_if = "Option::is_none")]
     aggregate: Option<Vec<AggregateGroupDto>>,
+    /// RFC 0065 B17: the groups whose tail could not be read; omitted when
+    /// every tail was read.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tail_unavailable: Vec<TailGroupDto>,
+}
+
+/// One entry of RFC 0065's `tail_unavailable`.
+#[derive(Serialize)]
+pub(crate) struct TailGroupDto {
+    group: u32,
+}
+
+/// One entry of RFC 0065's `parquet_unavailable`.
+#[derive(Serialize)]
+pub(crate) struct ObjectKeyDto {
+    key: String,
+}
+
+/// RFC 0065 B17's failure body: RFC 0016's error, `kind` `incomplete`, with
+/// what was unread beside it, each list omitted when empty.
+#[derive(Serialize)]
+pub(crate) struct IncompleteDto {
+    error: ErrorDetail,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tail_unavailable: Vec<TailGroupDto>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    parquet_unavailable: Vec<ObjectKeyDto>,
+}
+
+impl IncompleteDto {
+    /// The body for `error`, when it is [`QueryError::Incomplete`].
+    pub(crate) fn of(error: &ourios_querier::QueryError) -> Option<Self> {
+        let ourios_querier::QueryError::Incomplete {
+            tail_unavailable,
+            parquet_unavailable,
+        } = error
+        else {
+            return None;
+        };
+        Some(Self {
+            error: ErrorDetail {
+                kind: "incomplete",
+                message: error.to_string(),
+            },
+            tail_unavailable: tail_unavailable
+                .iter()
+                .map(|&group| TailGroupDto { group })
+                .collect(),
+            parquet_unavailable: parquet_unavailable
+                .iter()
+                .map(|key| ObjectKeyDto { key: key.clone() })
+                .collect(),
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -875,6 +1030,11 @@ impl From<&QueryResult> for LogQueryResponse {
                 .aggregate
                 .as_ref()
                 .map(|groups| groups.iter().map(AggregateGroupDto::from).collect()),
+            tail_unavailable: r
+                .tail_unavailable
+                .iter()
+                .map(|&group| TailGroupDto { group })
+                .collect(),
         }
     }
 }
@@ -980,6 +1140,7 @@ impl From<&LogBody> for LogBodyDto {
                 line: String::from_utf8_lossy(line).into_owned(),
                 reconstruction: match reconstruction {
                     Reconstruction::Faithful => "faithful",
+                    Reconstruction::RetainedLossy => "retained_lossy",
                     // `Reconstruction` is `#[non_exhaustive]`; `RetainedVerbatim`
                     // and any future non-faithful marker serialise as
                     // `"retained_verbatim"`.
@@ -1153,7 +1314,7 @@ async fn run_logs_query(
     mut query: ourios_querier::dsl::ir::Query,
     tenant: &TenantId,
     now: u64,
-    visibility: Option<ourios_querier::Visibility>,
+    options: QueryOptions,
     started: Instant,
 ) -> Response {
     // An aggregation — `count [by …]` or a scalar `sum`/`min`/`max`/
@@ -1169,9 +1330,6 @@ async fn run_logs_query(
     if !is_aggregation {
         apply_limit(&mut query.stages, DEFAULT_LIMIT, MAX_LIMIT);
     }
-    let options = visibility.map_or_else(QueryOptions::default, |v| {
-        QueryOptions::default().with_visibility(v)
-    });
     let result = state
         .querier
         .run_query_with(
@@ -1190,7 +1348,7 @@ async fn run_logs_query(
             QUERY_KIND_LOGS,
             elapsed,
             &LogQueryResponse::from(&result),
-            || state.metrics.record_logs(elapsed, &result),
+            || state.metrics.record_logs(tenant, elapsed, &result),
         ),
         Err(e) => {
             state
@@ -1307,6 +1465,21 @@ fn query_error_response(error: &ourios_querier::QueryError) -> Response {
             "column_forbidden",
             &error.to_string(),
         ),
+        // RFC 0065 B17: retryable, naming what was unread.
+        QueryError::Incomplete { .. } => {
+            log_server_exception(error);
+            let body = IncompleteDto::of(error).map(|dto| serde_json::to_vec(&dto));
+            let bytes = match body {
+                Some(Ok(bytes)) => bytes,
+                _ => b"{\"error\":{\"kind\":\"incomplete\"}}".to_vec(),
+            };
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::CONTENT_TYPE, "application/json")],
+                bytes,
+            )
+                .into_response()
+        }
         // `Storage` and any future `#[non_exhaustive]` variant → a scrubbed
         // 500. `QueryError::Display` is the H6-safe surface (it withholds the
         // engine detail), so this never leaks DataFusion/SQL text.
@@ -1742,5 +1915,37 @@ mod tests {
         ));
         // Malformed → Err (mapped to 400 by the caller).
         assert!(parse_body(&headers(Some("text/plain"), None), b"not a query").is_err());
+    }
+
+    /// RFC0069.3: a body whose stored bytes are not valid UTF-8 is marked
+    /// `retained_lossy` on the wire, not passed off as `retained_verbatim`.
+    #[test]
+    fn a_lossy_body_is_marked_retained_lossy() {
+        use ourios_miner::reconstruct::Reconstruction;
+        use ourios_querier::LogBody;
+
+        let label = |reconstruction| {
+            let dto = super::LogBodyDto::from(&LogBody::Rendered {
+                line: b"x".to_vec(),
+                reconstruction,
+            });
+            serde_json::to_value(dto).expect("serialise")["reconstruction"].clone()
+        };
+        assert_eq!(label(Reconstruction::RetainedLossy), "retained_lossy");
+        assert_eq!(label(Reconstruction::RetainedVerbatim), "retained_verbatim");
+        assert_eq!(label(Reconstruction::Faithful), "faithful");
+    }
+
+    /// RFC 0065 B17: a query that could not read all its input and was
+    /// required complete carries `error.type` `incomplete` on the query
+    /// metrics and the exception log, not the unclassified `_OTHER`.
+    #[test]
+    fn an_incomplete_query_is_classified_incomplete() {
+        let incomplete = ourios_querier::QueryError::Incomplete {
+            tail_unavailable: vec![3],
+            parquet_unavailable: Vec::new(),
+        };
+
+        assert_eq!(super::query_error_type(&incomplete), "incomplete");
     }
 }

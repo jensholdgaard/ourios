@@ -85,6 +85,8 @@ pub struct QuerierParams {
     /// (`querier.template_map.refresh.*`, RFC 0060 §3.4); `None` when the
     /// task is disabled.
     pub template_map_refresh: Option<Duration>,
+    /// `querier.tail.*` (RFC 0065 §3.8); `None` reads no tail.
+    pub tail: Option<crate::config::wal::QuerierTail>,
 }
 
 /// Resolved OTLP-receiver-role configuration (RFC 0003 §6.2).
@@ -208,6 +210,24 @@ pub struct ReceiverInputs<'a> {
     pub wal: WalInputs<'a>,
 }
 
+/// The querier role from its bare `OURIOS_QUERIER_*` variables.
+fn querier_from_env() -> Result<Option<QuerierParams>, String> {
+    let var = |name: &str| std::env::var(name).ok();
+    let enabled = var("OURIOS_QUERIER_ENABLED");
+    let http_addr = var("OURIOS_QUERIER_HTTP_ADDR");
+    let window_secs = var("OURIOS_QUERIER_DEFAULT_WINDOW_SECS");
+    let mcp_enabled = var("OURIOS_QUERIER_MCP_ENABLED");
+    let tail_peers = var("OURIOS_QUERIER_TAIL_PEERS");
+    build_querier_config(QuerierInputs {
+        enabled: enabled.as_deref(),
+        http_addr: http_addr.as_deref(),
+        default_window_secs: window_secs.as_deref(),
+        mcp_enabled: mcp_enabled.as_deref(),
+        tail_peers: tail_peers.as_deref(),
+        ..QuerierInputs::default()
+    })
+}
+
 /// Raw inputs for [`build_querier_config`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct QuerierInputs<'a> {
@@ -232,6 +252,10 @@ pub struct QuerierInputs<'a> {
     /// `querier.template_map.refresh.interval` (config-file only; default
     /// [`DEFAULT_TEMPLATE_MAP_REFRESH_INTERVAL`]).
     pub refresh_interval: Option<&'a str>,
+    /// `OURIOS_QUERIER_TAIL_PEERS` / `querier.tail.tail_peers` (RFC 0065 §3.8).
+    pub tail_peers: Option<&'a str>,
+    /// `querier.tail.tls` (config-file only, RFC 0030 §3.1).
+    pub tail_tls: Option<&'a TlsSection>,
 }
 
 /// Raw inputs for [`build_miner_config`] (RFC 0050 §3.2; config-file
@@ -321,17 +345,7 @@ pub fn config_from_env() -> Result<ServerConfig, String> {
         wal: wal_env.inputs(),
         ..ReceiverInputs::default()
     })?;
-    let querier_enabled = std::env::var("OURIOS_QUERIER_ENABLED").ok();
-    let querier_http_addr = std::env::var("OURIOS_QUERIER_HTTP_ADDR").ok();
-    let window_secs = std::env::var("OURIOS_QUERIER_DEFAULT_WINDOW_SECS").ok();
-    let mcp_enabled = std::env::var("OURIOS_QUERIER_MCP_ENABLED").ok();
-    let querier = build_querier_config(QuerierInputs {
-        enabled: querier_enabled.as_deref(),
-        http_addr: querier_http_addr.as_deref(),
-        default_window_secs: window_secs.as_deref(),
-        mcp_enabled: mcp_enabled.as_deref(),
-        ..QuerierInputs::default()
-    })?;
+    let querier = querier_from_env()?;
     let compaction_enabled = std::env::var("OURIOS_COMPACTION_ENABLED").ok();
     let interval_raw = std::env::var("OURIOS_COMPACTION_INTERVAL_SECS").ok();
     build_config(
@@ -423,6 +437,8 @@ pub fn server_config_from_file(file: &FileConfig) -> Result<ServerConfig, String
         http_tls: Some(&file.querier.http_tls),
         refresh_enabled: file.querier.template_map.refresh.enabled.as_deref(),
         refresh_interval: file.querier.template_map.refresh.interval.as_deref(),
+        tail_peers: file.querier.tail.tail_peers.as_deref(),
+        tail_tls: Some(&file.querier.tail.tls),
     })?;
     let promoted = build_promoted_attributes(
         &file.storage.promoted_attributes.resource,
@@ -591,12 +607,14 @@ pub fn build_querier_config(inputs: QuerierInputs<'_>) -> Result<Option<QuerierP
     };
     let template_map_refresh =
         build_template_map_refresh(inputs.refresh_enabled, inputs.refresh_interval)?;
+    let tail = crate::config::wal::build_querier_tail(inputs.tail_peers, inputs.tail_tls)?;
     Ok(Some(QuerierParams {
         http_addr,
         http_tls,
         default_window_nanos,
         mcp_enabled,
         template_map_refresh,
+        tail,
     }))
 }
 

@@ -625,6 +625,7 @@ async fn start_querier(
         // query-schema resource publishes it (RFC 0032 §3.1).
         promoted: config.promoted.clone(),
         template_map_refresh: params.template_map_refresh,
+        tail: params.tail.clone(),
     })
     .await?;
     println!("querier HTTP listening on {}", handle.http_addr);

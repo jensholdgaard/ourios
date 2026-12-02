@@ -74,6 +74,11 @@ pub struct TailResponse {
     /// The tenant's files published above `from` as of `read`.
     #[prost(string, repeated, tag = "2")]
     pub published: Vec<String>,
+    /// The cut of the last checkpoint the replica applied: a querier that
+    /// cannot read `checkpoint.json`, during a store outage, reads from it
+    /// (RFC 0065 §6.7). `0` from a replica that predates the field.
+    #[prost(uint64, tag = "3")]
+    pub checkpoint: u64,
 }
 
 /// A row's ingest position in its group's log (RFC 0065 §6.6), where a
@@ -149,11 +154,13 @@ pub struct TailQuery {
     pub from: u64,
 }
 
-/// A group's read point and its tenant's published keys above `from`.
+/// A group's read point, its tenant's published keys above `from`, and the
+/// cut of the last checkpoint the replica applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TailPoint {
     pub read: u64,
     pub published: Vec<String>,
+    pub checkpoint: u64,
 }
 
 /// A `TailScan` read, the request without its framing.
@@ -261,6 +268,7 @@ pub(super) async fn serve(
     Ok(TailResponse {
         read: point.read,
         published: point.published,
+        checkpoint: point.checkpoint,
     })
 }
 
@@ -386,6 +394,7 @@ impl From<TailResponse> for TailPoint {
         Self {
             read: response.read,
             published: response.published,
+            checkpoint: response.checkpoint,
         }
     }
 }

@@ -16,4 +16,5 @@ pub mod placement;
 pub mod raft;
 pub mod replica_id;
 pub mod route;
+pub mod tail_client;
 pub mod write;

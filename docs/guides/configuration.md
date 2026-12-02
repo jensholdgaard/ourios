@@ -160,6 +160,7 @@ auth:
 | `OURIOS_TEMPLATE_IDS_ALLOW_BOOTSTRAP` / `receiver.template_ids_allow_bootstrap` | authorise the one-time template-id bootstrap over existing data, for the upgrade to RFC 0059 only (default off); see [the bootstrap's cost](#the-template-id-bootstrap) |
 | `OURIOS_QUERIER_ENABLED` / `OURIOS_QUERIER_HTTP_ADDR` / `OURIOS_QUERIER_DEFAULT_WINDOW_SECS` | querier role |
 | `OURIOS_QUERIER_MCP_ENABLED` | the `/mcp` agent surface (RFC 0027) |
+| `OURIOS_QUERIER_TAIL_PEERS` / `querier.tail.tail_peers` | the tail pool a querier reads the replicated WAL's tail from; see [the querier's tail](#the-queriers-tail) |
 | `OURIOS_COMPACTION_ENABLED` / `OURIOS_COMPACTION_INTERVAL_SECS` | background compactor |
 
 Auth configuration is **file-only** — there are deliberately no
@@ -229,6 +230,29 @@ until it ends:
 
 ## The WAL backend
 
+### The disk under `wal_root`
+
+The WAL acknowledges a batch only after an fsync, so the disk under
+`wal_root` must keep what an fsync wrote. Use a local filesystem on a
+volume that also writes each sector atomically: a write cut off by power
+loss leaves the sector's old contents or its new ones, never zeros or a
+mix. A product name is not enough: check that your volume, under the
+conditions you run it in, documents the guarantee. For example, AWS EBS
+prevents torn writes for aligned 4, 8 and 16 KiB writes on Nitro
+instances; GCP Hyperdisk writes 128 KB units atomically within 1 MB
+boundaries; an NVMe drive declares the atomic write unit it keeps across
+a power failure (AWUPF). Consumer drives without power-loss protection
+give no such promise, and can lose data that was already fsynced.
+
+After a crash, recovery cuts a torn tail off the newest WAL segment: a
+partial frame, or a run of zeros from the end of the last valid frame to
+the end of the file
+([RFC 0068](../rfcs/0068-wal-zero-tail-recovery.md)). Those bytes were
+never acknowledged. Each cut logs a `WARN`
+`ourios.wal.recovery.tail.truncated` event and adds the bytes cut to
+`ourios.wal.recovery.truncated.size`. Any other damage stops recovery
+with an error naming the segment and offset.
+
 `receiver.wal.backend` chooses where the receiver's write-ahead log
 lives. `local` (the default) keeps one WAL under `wal_root`. `replicated`
 ([RFC 0065](../rfcs/0065-replicated-wal.md)) is validated at startup but
@@ -241,7 +265,7 @@ keys, under `receiver.wal.replicated`, are read only when it is selected:
 | `listen_addr` | the peer listener (default `0.0.0.0:4320`) |
 | `peers` | required; the voting replicas, `id=host:port,…`, ids unique |
 | `tail_peers` | required; the tail pool, `id=host:port,…`, no id also in `peers` |
-| `groups` | integer ≥ 1 (default 16) |
+| `groups` | integer from 1 to 256 (default 16) |
 | `replication_factor` | voters per group, `3` (default) or `5`, at most the number of `peers` |
 | `tail_replicas` | tail replicas per group, `1` (default) up to the number of `tail_peers` |
 | `tail_clients` | required; comma-separated querier certificate identities allowed to read the tail |
@@ -286,6 +310,79 @@ Changing the voting layout is not supported yet. `tail_peers`,
 change at any time. Each replica also writes its identity to
 `wal_root/replica.id` on its first start; a start that finds that file
 unreadable or malformed fails rather than replacing it.
+
+### The querier's tail
+
+A replicated WAL acknowledges records before they reach Parquet. A
+querier reads those records from the tail replicas under `querier.tail`
+([RFC 0065](../rfcs/0065-replicated-wal.md) §3.8):
+
+| Key | Meaning |
+|---|---|
+| `tail_peers` | the tail pool, `id=host:port,…`, in the receivers' `tail_peers` format |
+| `tls` | file-only; the querier's client certificate and the CA it verifies the tail replicas against (`client_ca_file` required) |
+
+```yaml
+querier:
+  enabled: true
+  tail:
+    tail_peers: ${env:OURIOS_QUERIER_TAIL_PEERS}
+    tls:
+      cert_file: /etc/ourios/querier-tls/tls.crt
+      key_file: /etc/ourios/querier-tls/tls.key
+      client_ca_file: /etc/ourios/querier-tls/ca.crt
+```
+
+Set both keys or neither. One without the other, a `tls` block without
+`client_ca_file`, or a malformed `tail_peers` fails startup naming the
+key. Because `tls` is file-only, `OURIOS_QUERIER_TAIL_PEERS` alone is
+refused. The querier's certificate identity must be listed in the
+receivers' `tail_clients`.
+
+The querier takes the voting layout from the store's
+`wal/replicated/cluster.json`, not from its own configuration. Its store
+credentials need read access to `wal/replicated/`. A read the store
+denies fails the query; it is never treated as "not replicated".
+`tail_peers` may differ from the receivers' while the tail pool changes.
+A peer that no longer hosts a group is asked last.
+
+A query whose tail cannot be read still answers with the records already
+in Parquet, and names each group whose tail went unread in a top-level
+`tail_unavailable` array, omitted when every tail was read. The MCP
+`query_logs` tool carries the same array in its result and structured
+content. A client that ignores the field sees the response it always
+has, so set `require_complete` wherever a missing record must not pass
+for "nothing happened", such as in alerting rules:
+
+```sh
+curl -s http://localhost:4319/v1/query \
+  -H 'X-Ourios-Tenant: checkout' \
+  -H 'Content-Type: application/json' \
+  -d '{"query": "severity >= error | count", "require_complete": true}'
+```
+
+With it, the query fails with a retryable `503` instead, naming what was
+unread and returning no rows. `query_logs` takes `require_complete` as an
+argument and fails as a tool error with the same object as its
+structured content:
+
+```json
+{
+  "error": { "kind": "incomplete", "message": "..." },
+  "tail_unavailable": [ { "group": 3 } ]
+}
+```
+
+`require_complete` is a JSON boolean on a JSON body, the `{"query": …}`
+wrapper or the structured form alike; a plain-text body cannot carry it.
+A query also fails, `require_complete` or not, when the querier cannot
+read a group's cuts or the store's layout at all: it cannot then name
+every group it would miss.
+
+A querier **without** `querier.tail` refuses to start over a store that
+holds a replicated layout, naming `querier.tail`. It also checks for one
+before every query, so a layout written after it started fails its next
+query.
 
 ## Listener TLS
 

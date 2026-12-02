@@ -77,6 +77,53 @@ pub struct QueryStats {
     /// the scan (each one's footer is read even when every row group is
     /// pruned). A drift query counts the audit files of each of its scans.
     pub files_opened: u64,
+    /// Stored cells the returned rows could not decode, each returned
+    /// degraded instead of failing the query (RFC 0069 §3.2).
+    pub undecodable_cells: UndecodableCells,
+}
+
+/// Degraded cells by the Parquet column holding them (RFC 0069 §3.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UndecodableCells {
+    /// Structured bodies that did not decode, and bodies that are not
+    /// valid UTF-8.
+    pub body: u64,
+    /// Log attribute cells.
+    pub attributes: u64,
+    /// Resource attribute cells.
+    pub resource_attributes: u64,
+    /// Scope attribute cells.
+    pub scope_attributes: u64,
+}
+
+impl UndecodableCells {
+    /// Each column's count, by its Parquet column name.
+    #[must_use]
+    pub fn by_column(&self) -> [(&'static str, u64); 4] {
+        [
+            (ourios_parquet::columns::BODY, self.body),
+            (ourios_parquet::columns::ATTRIBUTES, self.attributes),
+            (
+                ourios_parquet::columns::RESOURCE_ATTRIBUTES,
+                self.resource_attributes,
+            ),
+            (
+                ourios_parquet::columns::SCOPE_ATTRIBUTES,
+                self.scope_attributes,
+            ),
+        ]
+    }
+
+    /// Count one degraded cell of `column`.
+    pub(crate) fn add(&mut self, column: &str) {
+        match column {
+            ourios_parquet::columns::BODY => self.body += 1,
+            ourios_parquet::columns::ATTRIBUTES => self.attributes += 1,
+            ourios_parquet::columns::RESOURCE_ATTRIBUTES => self.resource_attributes += 1,
+            _ => self.scope_attributes += 1,
+        }
+    }
 }
 
 /// Additive execution options for [`Querier::run_query_with`]. The
@@ -110,6 +157,10 @@ pub struct QueryOptions {
     /// or a resolver without the graph); `Some` = the caller's two-step
     /// decision, applied at plan time (see [`Visibility`]).
     pub visibility: Option<Visibility>,
+    /// RFC 0065 B17: fail with [`QueryError::Incomplete`] rather than
+    /// answer when part of the input could not be read. Off by default: the
+    /// result then names what was unread ([`QueryResult::tail_unavailable`]).
+    pub require_complete: bool,
 }
 
 impl QueryOptions {
@@ -120,7 +171,16 @@ impl QueryOptions {
         Self {
             elide_count_scan: true,
             visibility: None,
+            require_complete: false,
         }
+    }
+
+    /// These options failing a query whose input could not all be read
+    /// (RFC 0065 B17).
+    #[must_use]
+    pub fn with_require_complete(mut self) -> Self {
+        self.require_complete = true;
+        self
     }
 
     /// These options with the RFC 0047 §3.4 visibility decision attached.
@@ -167,6 +227,10 @@ pub struct QueryResult {
     /// equivalence; the plain-string shape keeps it engine-free (§4.6) and
     /// directly serializable on the RFC 0016 endpoint.
     pub aggregate: Option<Vec<AggregateGroup>>,
+    /// RFC 0065 B17: the replication groups whose tail could not be read,
+    /// sorted. The result holds their records already in Parquet, not those
+    /// still only in the tail. Empty when every tail was read.
+    pub tail_unavailable: Vec<u32>,
     /// **Template-map acquisition bytes** (RFC 0033 §3.6, amending the
     /// pre-0033 audit-stream-only meaning): the total bytes fetched to
     /// obtain the body-rendering capability behind the returned `records`,
@@ -265,6 +329,27 @@ pub enum QueryError {
     /// §3.4 masking — a filter or aggregation on a content column). Names
     /// the column: it is configuration, not data.
     Forbidden { column: String },
+    /// The cuts of a group the tenant is in cannot be read (RFC 0065 §6.7),
+    /// so which groups' tails would go unread is not known: the query fails
+    /// rather than answer as if the rest were complete. A tail that cannot
+    /// be read past its cuts is named in [`QueryResult::tail_unavailable`]
+    /// instead, or with [`QueryOptions::require_complete`] fails as
+    /// [`Self::Incomplete`].
+    TailUnavailable { group: u32 },
+    /// Part of the input could not be read and the caller required a
+    /// complete answer (RFC 0065 B17): the groups whose tail, and the
+    /// objects of the store, that were unread, each sorted.
+    Incomplete {
+        tail_unavailable: Vec<u32>,
+        parquet_unavailable: Vec<String>,
+    },
+    /// The replicated layout cannot be read, so no group's tail is known
+    /// (RFC 0065 §3.8): the query fails rather than answer without it.
+    TailLayoutUnavailable,
+    /// The store holds a replicated WAL, and this querier is not configured
+    /// to read its tail (RFC 0065 §3.8): the query fails rather than answer
+    /// without the acknowledged records not yet published.
+    TailNotConfigured,
 }
 
 impl std::fmt::Display for QueryError {
@@ -279,6 +364,25 @@ impl std::fmt::Display for QueryError {
             Self::Forbidden { column } => {
                 write!(f, "column `{column}` is not readable by this principal")
             }
+            Self::TailUnavailable { group } => {
+                write!(f, "the tail of group {group} cannot be read")
+            }
+            Self::Incomplete {
+                tail_unavailable,
+                parquet_unavailable,
+            } => write!(
+                f,
+                "the query's input could not all be read: the tail of groups \
+                 {tail_unavailable:?}, the objects {parquet_unavailable:?}"
+            ),
+            Self::TailLayoutUnavailable => {
+                write!(f, "the replicated layout cannot be read, so no tail can be")
+            }
+            Self::TailNotConfigured => write!(
+                f,
+                "the store holds a replicated WAL, and this querier has no querier.tail \
+                 to read its tail"
+            ),
         }
     }
 }

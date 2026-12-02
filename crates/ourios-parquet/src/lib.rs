@@ -41,11 +41,16 @@ pub mod manifest;
 mod panic_boundary;
 mod parquet_io;
 pub mod partition;
+pub mod positions;
 pub mod promoted;
 pub mod reader;
 pub mod record_batch;
+mod row;
 pub mod store;
 pub mod writer;
+
+#[cfg(test)]
+mod test_records;
 
 pub use audit_reader::{AuditReader, AuditReaderError};
 pub use audit_record_batch::{AuditBatchError, audit_events_to_batch};
@@ -54,10 +59,11 @@ pub use audit_writer::{AuditWriter, AuditWriterError, AuditWrittenFile, derive_a
 pub use compaction::{
     CommitHook, Committed, CompactionError, CompactionOutcome, CompactionPlan, CompactionPolicy,
     CompactionStats, MemoryPhase, OrphanGc, PartitionSnapshot, PlanCounts, RowFilter, RowHooks,
-    RowObserver, compact_partition, compact_partition_hooked,
-    compact_partition_with_flush_threshold, compact_partition_with_promoted,
-    compact_partition_with_sort_budget, gc_orphans, hour_partitions, partition_snapshot,
-    plan_candidates, plan_candidates_counted, plan_compaction_counted,
+    RowObserver, UnidentifiedObserver, UnidentifiedRow, compact_partition,
+    compact_partition_hooked, compact_partition_with_flush_threshold,
+    compact_partition_with_promoted, compact_partition_with_sort_budget, gc_orphans,
+    hour_partitions, partition_snapshot, plan_candidates, plan_candidates_counted,
+    plan_compaction_counted,
 };
 pub use id_max::{FooterMax, IdColumns, IdMaxError, decoded_max, footer_max, object_max_id};
 pub use manifest::{
@@ -69,10 +75,14 @@ pub use partition::{
     percent_decode_tenant, percent_encode_tenant,
 };
 pub use promoted::{PromotedAttributes, PromotedClass, PromotedKey, SERVICE_NAME_KEY};
-pub use reader::{Reader, ReaderError, ShapeValidation, batch_to_mined_records};
+pub use reader::{
+    DegradedBatch, Reader, ReaderError, ShapeValidation, UndecodableCell,
+    batch_to_degraded_records, batch_to_mined_records,
+};
 pub use record_batch::{
     BatchError, IngestColumns, mined_records_to_batch, mined_records_to_batch_with_promoted,
 };
+pub use row::{ReprojectError, with_promoted_columns};
 pub use store::{
     Caller, DelimitedListing, ListedObject, QueryPhase, S3Config, Store, StoreConfig, StoreError,
     Suffix,

@@ -249,12 +249,91 @@ fn rfc0065_11_ack_to_queryable_is_under_five_seconds() {
 /// true` fails with HTTP `503` and an MCP tool error naming the group in
 /// the §6.7 wire form, and returns no rows.
 #[test]
-#[ignore = "RFC0065.14 stub — implemented with `require_complete` on the query endpoint and MCP"]
+#[ignore = "RFC0065.14 tail half implemented as crate tests over the querier router: querier_tail_tests::rfc0065_14_require_complete_fails_with_503_naming_the_tail and ::rfc0065_14_query_logs_require_complete_is_a_tool_error_naming_the_tail"]
 fn rfc0065_14_require_complete_fails_when_the_tail_is_unavailable() {
     todo!(
         "RFC0065.14 — `require_complete: true` with the tail unavailable gives \
          HTTP 503 and an MCP tool error naming the group, and no rows"
     );
+}
+
+/// Scenario RFC0065.35 — a querier holding only `querier.tail` finds a
+/// tenant's group, voters and cut from the store's layout and formation,
+/// asks the next tail peer in rendezvous order when one does not host the
+/// group, spreads its calls across the hosts it found, and reads the tail
+/// with the layout it kept during a store outage.
+#[test]
+#[ignore = "RFC0065.35 stub — implemented with the querier's tail client and its wiring (T3c/T3d)"]
+fn rfc0065_35_a_querier_finds_the_tail_from_the_stores_layout() {
+    todo!(
+        "RFC0065.35 — a served querier with only `querier.tail` and one stale tail peer \
+         returns acknowledged records not yet published"
+    );
+}
+
+/// A querier on `root` with no `querier.tail`.
+fn untailed_querier(root: &std::path::Path) -> ourios_server::querier::QuerierConfig {
+    ourios_server::querier::QuerierConfig {
+        http_addr: "127.0.0.1:0".parse().expect("addr"),
+        http_tls: None,
+        store: ourios_parquet::StoreConfig::Local(root.to_path_buf()),
+        mcp_enabled: false,
+        auth: ourios_serving::AuthResolver::static_only(None),
+        default_window_nanos: 3600 * 1_000_000_000,
+        promoted: ourios_parquet::PromotedAttributes::default(),
+        template_map_refresh: None,
+        tail: None,
+    }
+}
+
+/// Write a replicated WAL's layout into the store at `root`, as the first
+/// replicated receiver does.
+async fn write_layout(root: &std::path::Path) {
+    use ourios_ingester::replicated::layout::{LAYOUT_KEY, VotingLayout};
+    let groups = std::num::NonZeroU32::new(1).expect("one");
+    let layout = VotingLayout::new(["v1", "v2", "v3"], groups, 3)
+        .encode()
+        .expect("encode");
+    ourios_parquet::Store::local(root)
+        .expect("store")
+        .put(LAYOUT_KEY, layout)
+        .await
+        .expect("layout");
+}
+
+/// Scenario RFC0065.35 — a querier without `querier.tail` over a store
+/// holding a replicated layout refuses to start, and one started before
+/// the layout was written fails its queries naming the section once it
+/// appears. A denied layout read failing the query is covered in
+/// `tail_source`'s unit tests, since a local store cannot deny one.
+#[tokio::test]
+async fn rfc0065_35_a_querier_without_tail_config_refuses_a_replicated_store() {
+    let early = tempfile::TempDir::new().expect("temp");
+    let handle = ourios_server::querier::serve(untailed_querier(early.path()))
+        .await
+        .expect("no layout yet: the querier starts");
+    let query = || {
+        reqwest::Client::new()
+            .post(format!("http://{}/v1/query", handle.http_addr))
+            .header("x-ourios-tenant", "acme")
+            .body("true | count")
+            .send()
+    };
+    let before = query().await.expect("query");
+    assert!(before.status().is_success(), "{}", before.status());
+
+    write_layout(early.path()).await;
+    let after = query().await.expect("query");
+    let status = after.status();
+    let body = after.text().await.expect("body");
+    assert!(!status.is_success(), "{status}: {body}");
+    assert!(body.contains("querier.tail"), "{body}");
+    handle.shutdown().await.ok();
+
+    let Err(refusal) = ourios_server::querier::serve(untailed_querier(early.path())).await else {
+        panic!("a querier without querier.tail refuses a replicated store");
+    };
+    assert!(refusal.contains("querier.tail"), "{refusal}");
 }
 
 /// Scenario RFC0065.14 — the same holds for `parquet_unavailable` during a
@@ -320,4 +399,45 @@ fn rfc0065_17_the_chart_renders_the_replicated_shape() {
         resolve("t-ourios-wal-tail-0").role,
         NodeRole::TailReplica
     ));
+}
+
+/// RFC 0065 §3.8: a querier configured with `querier.tail` builds its tail
+/// client at start, so a client certificate it cannot load refuses the
+/// start, naming the section, rather than failing every query later.
+#[tokio::test]
+async fn a_querier_tail_certificate_that_cannot_load_refuses_the_start() {
+    use ourios_server::config::wal::{Peer, QuerierTail};
+
+    let bucket = tempfile::TempDir::new().expect("temp");
+    let missing = bucket.path().join("missing");
+    let config = ourios_server::querier::QuerierConfig {
+        http_addr: "127.0.0.1:0".parse().expect("addr"),
+        http_tls: None,
+        store: ourios_parquet::StoreConfig::Local(bucket.path().to_path_buf()),
+        mcp_enabled: false,
+        auth: ourios_serving::AuthResolver::static_only(None),
+        default_window_nanos: 3600 * 1_000_000_000,
+        promoted: ourios_parquet::PromotedAttributes::default(),
+        template_map_refresh: None,
+        tail: Some(QuerierTail {
+            tail_peers: vec![Peer {
+                id: "tail-0".to_owned(),
+                host: "tail-0.wal".to_owned(),
+                port: 4320,
+            }],
+            tls: ourios_serving::tls::TlsSettings {
+                cert_file: missing.join("querier.crt"),
+                key_file: missing.join("querier.key"),
+                client_ca_file: Some(missing.join("ca.crt")),
+                min_version: ourios_serving::tls::TlsMinVersion::V1_2,
+                reload_interval: None,
+            },
+        }),
+    };
+
+    let Err(error) = ourios_server::querier::serve(config).await else {
+        panic!("the start is refused");
+    };
+
+    assert!(error.contains("querier.tail.tls"), "{error}");
 }

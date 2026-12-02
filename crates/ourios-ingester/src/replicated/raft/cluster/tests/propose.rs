@@ -200,6 +200,9 @@ async fn a_queued_proposal_is_refused_once_another_flusher_is_named() {
 /// A proposal queued on a leader that loses the group while it waits is
 /// refused as `not_leader` once it holds the lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "superseded: since openraft 0.10.2 a retried transfer to the same target keeps the \
+            first attempt's deadline, so retrying at a lagging follower no longer replaces \
+            the leader; see a_queued_proposal_is_refused_once_a_caught_up_follower_takes_over"]
 async fn a_queued_proposal_is_refused_once_its_leader_is_replaced() {
     let (cluster, leader, cut, targets) = proposing_with_targets().await;
     let follower = (0..3).find(|&i| i != leader).expect("a follower");
@@ -214,6 +217,49 @@ async fn a_queued_proposal_is_refused_once_its_leader_is_replaced() {
             raft.trigger().transfer_leader(to).await.expect("transfer");
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
+    };
+    let report_only = Report {
+        checkpoint: None,
+        ..report(cluster.id(3), cut)
+    };
+
+    let outcome = queued(&cluster, (leader, &targets[leader]), &report_only, replace).await;
+
+    assert!(matches!(outcome, Outcome::NotLeader { .. }), "{outcome:?}");
+    cluster.shutdown().await;
+}
+
+/// A proposal queued on a leader that loses the group while it waits is
+/// refused as `not_leader` once it holds the lock. The leader hands the
+/// group to a follower that holds its whole log: a lagging target drops
+/// the transfer, and a retry to it keeps the first attempt's deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_proposal_is_refused_once_a_caught_up_follower_takes_over() {
+    let (cluster, leader, cut, targets) = proposing_with_targets().await;
+    let follower = (0..3).find(|&i| i != leader).expect("a follower");
+    let replace = async {
+        let raft = cluster.node(leader).raft(GROUP);
+        let to = cluster.id(follower);
+        let wait = raft.wait(Some(Duration::from_secs(20)));
+        wait.metrics(
+            |m| {
+                let matched = m
+                    .replication
+                    .as_ref()
+                    .and_then(|r| r.get(&to).copied().flatten());
+                matched.map(|id| id.index) == m.last_log_index
+            },
+            "the follower holds the leader's log",
+        )
+        .await
+        .expect("caught up");
+        raft.trigger().transfer_leader(to).await.expect("transfer");
+        wait.metrics(
+            |m| m.current_leader != Some(cluster.id(leader)),
+            "another node leads",
+        )
+        .await
+        .expect("replaced");
     };
     let report_only = Report {
         checkpoint: None,

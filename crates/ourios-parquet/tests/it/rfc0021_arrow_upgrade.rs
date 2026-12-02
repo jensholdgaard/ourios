@@ -3,8 +3,9 @@
 //! Scenario ids (RFC0021.1–.6, phase 1) are pinned here so the RFC → test
 //! mapping is greppable from `red` on (per `docs/verification.md` §2.3).
 //! Phase-2 scenarios (`.7`–`.9`) were upstream-gated (RFC 0021 §5b); phase
-//! 2a's `.8` is live, and phase 2b's `.7` and `.9` half are red stubs from
-//! `DataFusion` 56.0.0, the release that accepts `object_store` 0.14.
+//! 2a's `.8` is live. Phase 2b opened with `DataFusion` 56.0.0, the release
+//! that accepts `object_store` 0.14: `.9`'s quick-xml half is live, and `.7`
+//! is a marker pointing at the RFC0013.3/.4 localstack suites.
 //!
 //! Two things here are **live from red**, not stubs:
 //!
@@ -410,10 +411,8 @@ fn rfc0021_6_full_gate_green() {}
 /// Scenario RFC0021.7 — CAS survives `object_store` 0.14.
 /// See `docs/rfcs/0021-datafusion-arrow-upgrade.md` §5.
 #[test]
-#[ignore = "RFC0021.7 red — discharged when the RFC0013.3/.4 localstack CAS suites pass on object_store 0.14; this marker then points at that oracle"]
-fn rfc0021_7_cas_survives_object_store_0_14() {
-    todo!("RFC0021.7: the RFC0013.3/.4 localstack suites on object_store 0.14")
-}
+#[ignore = "RFC0021.7 discharged — the RFC0013.3/.4 localstack CAS suites ran green on object_store 0.14.2 (the s3 integration job on #846); this marker points at that oracle"]
+fn rfc0021_7_cas_survives_object_store_0_14() {}
 
 /// Scenario RFC0021.9 (phase 2b half) — quick-xml ignores retired.
 /// See `docs/rfcs/0021-datafusion-arrow-upgrade.md` §5.
@@ -422,7 +421,6 @@ fn rfc0021_7_cas_survives_object_store_0_14() {
 /// and neither `deny.toml` nor either `osv-scanner.toml` still ignores
 /// RUSTSEC-2026-0194/0195.
 #[test]
-#[ignore = "RFC0021.9 phase 2b red — passes once object_store 0.14 brings quick-xml 0.41 and the ignores are removed"]
 fn rfc0021_9_quick_xml_ignores_are_retired() {
     for lockfile in ["Cargo.lock", "fuzz/Cargo.lock"] {
         let lock = workspace_file(lockfile);

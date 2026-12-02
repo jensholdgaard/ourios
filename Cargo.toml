@@ -28,7 +28,7 @@ exclude = ["fuzz"]
 # bumps this one line; the matching `vX.Y.Z` tag then drives cargo-dist + image.
 version = "0.17.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/jensholdgaard/ourios"
 

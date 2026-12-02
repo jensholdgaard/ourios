@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use openraft::async_runtime::WatchReceiver as _;
-use openraft::errors::Fatal;
+use openraft::errors::RaftError;
 use openraft::storage::RaftLogStorage as _;
 use openraft::type_config::alias::WatchReceiverOf;
-use openraft::{Raft, RaftMetrics};
+use openraft::{ConfigError, Raft, RaftMetrics};
 use ourios_wal::WalConfig;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -105,7 +105,7 @@ pub enum HostError {
     },
     Raft {
         group: u32,
-        source: Fatal<RaftTypes>,
+        source: RaftError<RaftTypes, ConfigError>,
     },
 }
 

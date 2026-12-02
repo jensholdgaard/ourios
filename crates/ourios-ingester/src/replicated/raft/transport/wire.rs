@@ -11,8 +11,8 @@ use std::io;
 
 use openraft::impls::leader_id_std::LeaderId;
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, AppendError, AppendResult, SnapshotResponse,
-    StreamAppendError, StreamAppendResult, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, StreamAppendError,
+    StreamAppendResult, VoteRequest, VoteResponse,
 };
 use openraft::type_config::alias::{SnapshotMetaOf, SnapshotOf};
 use prost::Message as _;
@@ -384,23 +384,45 @@ pub enum AppendOutcome {
     HigherVote(WireVote),
 }
 
+/// A unary append's answer as the wire carries it: openraft's v1
+/// `AppendEntriesResponse`, which moved to `openraft-legacy`, kept here so
+/// the peer protocol does not change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppendAnswer {
+    Success,
+    PartialSuccess(Option<LogId>),
+    Conflict,
+    HigherVote(Vote),
+}
+
+/// A follower's [`AppendResult`] as the unary answer, dropping the
+/// acknowledged log id and the conflict hint as openraft's v1 conversion
+/// did: the leader reads them back from the append it sent.
+impl From<AppendResult<RaftTypes>> for AppendAnswer {
+    fn from(result: AppendResult<RaftTypes>) -> Self {
+        match result {
+            Ok(_) => Self::Success,
+            Err(AppendError::Conflict { .. }) => Self::Conflict,
+            Err(AppendError::HigherVote(vote)) => Self::HigherVote(vote),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct AppendResponse {
     #[prost(oneof = "AppendOutcome", tags = "1, 2, 3, 4")]
     pub outcome: Option<AppendOutcome>,
 }
 
-impl From<&AppendEntriesResponse<RaftTypes>> for AppendResponse {
-    fn from(response: &AppendEntriesResponse<RaftTypes>) -> Self {
+impl From<&AppendAnswer> for AppendResponse {
+    fn from(response: &AppendAnswer) -> Self {
         let outcome = match response {
-            AppendEntriesResponse::Success => AppendOutcome::Success(()),
-            AppendEntriesResponse::PartialSuccess(id) => AppendOutcome::PartialSuccess(Matched {
+            AppendAnswer::Success => AppendOutcome::Success(()),
+            AppendAnswer::PartialSuccess(id) => AppendOutcome::PartialSuccess(Matched {
                 log_id: wire_id(id.as_ref()),
             }),
-            AppendEntriesResponse::Conflict => AppendOutcome::Conflict(()),
-            AppendEntriesResponse::HigherVote(vote) => {
-                AppendOutcome::HigherVote(WireVote::from(vote))
-            }
+            AppendAnswer::Conflict => AppendOutcome::Conflict(()),
+            AppendAnswer::HigherVote(vote) => AppendOutcome::HigherVote(WireVote::from(vote)),
         };
         Self {
             outcome: Some(outcome),
@@ -409,16 +431,14 @@ impl From<&AppendEntriesResponse<RaftTypes>> for AppendResponse {
 }
 
 impl Reply for AppendResponse {
-    type Raft = AppendEntriesResponse<RaftTypes>;
+    type Raft = AppendAnswer;
 
-    fn into_raft(self) -> Result<AppendEntriesResponse<RaftTypes>, Malformed> {
+    fn into_raft(self) -> Result<AppendAnswer, Malformed> {
         Ok(match required(self.outcome, "outcome")? {
-            AppendOutcome::Success(()) => AppendEntriesResponse::Success,
-            AppendOutcome::PartialSuccess(m) => {
-                AppendEntriesResponse::PartialSuccess(raft_id(m.log_id))
-            }
-            AppendOutcome::Conflict(()) => AppendEntriesResponse::Conflict,
-            AppendOutcome::HigherVote(vote) => AppendEntriesResponse::HigherVote(vote.try_into()?),
+            AppendOutcome::Success(()) => AppendAnswer::Success,
+            AppendOutcome::PartialSuccess(m) => AppendAnswer::PartialSuccess(raft_id(m.log_id)),
+            AppendOutcome::Conflict(()) => AppendAnswer::Conflict,
+            AppendOutcome::HigherVote(vote) => AppendAnswer::HigherVote(vote.try_into()?),
         })
     }
 }
@@ -432,18 +452,18 @@ impl Reply for AppendResponse {
 /// [`Malformed`] for a conflict on an append without a `prev_log_id`,
 /// which every log holds.
 pub fn append_result(
-    response: &AppendEntriesResponse<RaftTypes>,
+    response: &AppendAnswer,
     prev: Option<LogId>,
     last: Option<LogId>,
 ) -> Result<AppendResult<RaftTypes>, Malformed> {
     Ok(match response {
-        AppendEntriesResponse::Success => Ok(last),
-        AppendEntriesResponse::PartialSuccess(id) => Ok(*id),
-        AppendEntriesResponse::Conflict => Err(AppendError::Conflict {
+        AppendAnswer::Success => Ok(last),
+        AppendAnswer::PartialSuccess(id) => Ok(*id),
+        AppendAnswer::Conflict => Err(AppendError::Conflict {
             log_id: required(prev, "a conflict's prev_log_id")?,
             hint: None,
         }),
-        AppendEntriesResponse::HigherVote(vote) => Err(AppendError::HigherVote(*vote)),
+        AppendAnswer::HigherVote(vote) => Err(AppendError::HigherVote(*vote)),
     })
 }
 
@@ -819,12 +839,12 @@ mod tests {
         })
     }
 
-    fn append_response() -> impl Strategy<Value = AppendEntriesResponse<RaftTypes>> {
+    fn append_response() -> impl Strategy<Value = AppendAnswer> {
         prop_oneof![
-            Just(AppendEntriesResponse::Success),
-            proptest::option::of(log_id()).prop_map(AppendEntriesResponse::PartialSuccess),
-            Just(AppendEntriesResponse::Conflict),
-            vote().prop_map(AppendEntriesResponse::HigherVote),
+            Just(AppendAnswer::Success),
+            proptest::option::of(log_id()).prop_map(AppendAnswer::PartialSuccess),
+            Just(AppendAnswer::Conflict),
+            vote().prop_map(AppendAnswer::HigherVote),
         ]
     }
 
@@ -1196,32 +1216,29 @@ mod tests {
         let (prev, last) = (Some(id(3)), Some(id(5)));
         let vote = Vote::new(2, node(1));
         let cases = [
-            (AppendEntriesResponse::Success, Ok(last)),
+            (AppendAnswer::Success, Ok(last)),
+            (AppendAnswer::PartialSuccess(Some(id(4))), Ok(Some(id(4)))),
             (
-                AppendEntriesResponse::PartialSuccess(Some(id(4))),
-                Ok(Some(id(4))),
-            ),
-            (
-                AppendEntriesResponse::Conflict,
+                AppendAnswer::Conflict,
                 Err(AppendError::Conflict {
                     log_id: id(3),
                     hint: None,
                 }),
             ),
             (
-                AppendEntriesResponse::HigherVote(vote),
+                AppendAnswer::HigherVote(vote),
                 Err(AppendError::HigherVote(vote)),
             ),
         ];
         for (response, expected) in cases {
             let result = append_result(&response, prev, last).expect("well formed");
-            assert_eq!(result, expected, "{response}");
+            assert_eq!(result, expected, "{response:?}");
         }
     }
 
     #[test]
     fn a_conflict_on_an_append_from_the_empty_log_is_refused() {
         let last = Some(LogId::from(WireLogId { term: 1, index: 1 }));
-        assert!(append_result(&AppendEntriesResponse::Conflict, None, last).is_err());
+        assert!(append_result(&AppendAnswer::Conflict, None, last).is_err());
     }
 }

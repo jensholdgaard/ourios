@@ -12,9 +12,7 @@ use std::task::{Context, Poll};
 use futures_util::{Stream, StreamExt as _};
 use openraft::Raft;
 use openraft::errors::Fatal;
-use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, AppendResult, StreamAppendError,
-};
+use openraft::raft::{AppendEntriesRequest, AppendResult, StreamAppendError};
 use openraft::storage::RaftStateMachine;
 use ourios_serving::tls_serve::{ReloadingAcceptor, tls_incoming};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -39,8 +37,8 @@ use gate::{Gated, Tails, refuse_undecoded};
 /// A tail target and who may read it.
 use super::trace::{Call, Carried, StreamCall, Traced, Tracing};
 use super::wire::{
-    AppendRequest, AppendResponse, Header, MAX_MESSAGE_BYTES, Malformed, SnapshotRequest,
-    StreamAppendResponse, WireSnapshotResponse, WireVoteRequest, WireVoteResponse,
+    AppendAnswer, AppendRequest, AppendResponse, Header, MAX_MESSAGE_BYTES, Malformed,
+    SnapshotRequest, StreamAppendResponse, WireSnapshotResponse, WireVoteRequest, WireVoteResponse,
 };
 use super::{
     APPEND, FORWARD, IDENTIFY, INSTALL_SNAPSHOT, PRE_VOTE, PROPOSE, READ_INDEX, SERVICE,
@@ -260,7 +258,7 @@ where
         let raft = self.route(request.header.take())?;
         let rpc = request.into_raft()?;
         let response = raft.append_entries(rpc).await.map_err(|e| stopped(&e))?;
-        Ok(AppendResponse::from(&AppendEntriesResponse::from(response)))
+        Ok(AppendResponse::from(&AppendAnswer::from(response)))
     }
 
     /// Open a `StreamAppend` stream: its first message routes it, and the

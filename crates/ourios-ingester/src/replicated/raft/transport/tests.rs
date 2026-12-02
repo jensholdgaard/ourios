@@ -10,7 +10,7 @@ use futures_util::StreamExt as _;
 use openraft::async_runtime::WatchReceiver as _;
 use openraft::errors::RPCError;
 use openraft::network::{RPCOption, RaftNetworkFactory, v2::RaftNetworkV2};
-use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse, StreamAppendError, VoteRequest};
+use openraft::raft::{AppendEntriesRequest, StreamAppendError, VoteRequest};
 use opentelemetry::global::BoxedTracer;
 use opentelemetry::trace::{SpanKind, Status as SpanStatus};
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SpanData};
@@ -25,8 +25,8 @@ use super::super::state_machine::GroupSm;
 use super::super::types::{Entry, NodeId, RaftTypes, TenantBatchBytes, Vote};
 use super::trace::Tracing;
 use super::wire::{
-    AppendRequest, AppendResponse, Header, MAX_MESSAGE_BYTES, StreamAppendResponse, WireLogId,
-    WireVote,
+    AppendAnswer, AppendRequest, AppendResponse, Header, MAX_MESSAGE_BYTES, StreamAppendResponse,
+    WireLogId, WireVote,
 };
 use super::{
     APPEND, ForwardRequest, ForwardTarget, Forwarded, PeerClient, Peers, ReplicationServer,
@@ -296,8 +296,8 @@ async fn an_entry_over_four_mib_replicates() {
         .append_entries(append(vec![entry(0, 5 * MIB)]), option())
         .await;
     assert_eq!(
-        AppendEntriesResponse::from(response.expect("append")),
-        AppendEntriesResponse::Success
+        AppendAnswer::from(response.expect("append")),
+        AppendAnswer::Success
     );
     node.kill().await;
 }
@@ -325,8 +325,8 @@ async fn a_batch_over_the_byte_budget_is_a_partial_success() {
     let second = rpc.entries[1].log_id;
     let response = client.append_entries(rpc, option()).await;
     assert_eq!(
-        AppendEntriesResponse::from(response.expect("append")),
-        AppendEntriesResponse::PartialSuccess(Some(second))
+        AppendAnswer::from(response.expect("append")),
+        AppendAnswer::PartialSuccess(Some(second))
     );
     node.kill().await;
 }
@@ -728,8 +728,8 @@ async fn a_stream_answers_each_append_in_order() {
     let next = consecutive(&[3, 2, 1, 1]).remove(3);
     let unary = client.append_entries(next, option()).await;
     assert_eq!(
-        AppendEntriesResponse::from(unary.expect("unary")),
-        AppendEntriesResponse::Success
+        AppendAnswer::from(unary.expect("unary")),
+        AppendAnswer::Success
     );
     node.kill().await;
 }

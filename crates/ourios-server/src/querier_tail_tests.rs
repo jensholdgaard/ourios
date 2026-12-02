@@ -272,3 +272,26 @@ fn an_incomplete_tool_result_fails_the_tool_span() {
         None
     );
 }
+
+/// RFC 0065 B17 during an outage: the response names the Parquet it could
+/// not read as `parquet_unavailable`, each entry an object key or prefix.
+#[test]
+fn unread_parquet_is_named_in_the_response() {
+    let mut result = ourios_querier::QueryResult::default();
+    result.parquet_unavailable = vec![
+        "data/tenant_id=acme/".to_owned(),
+        "data/tenant_id=acme/x.parquet".to_owned(),
+    ];
+
+    let body =
+        serde_json::to_value(crate::querier::LogQueryResponse::from(&result)).expect("serialize");
+
+    assert_eq!(
+        body["parquet_unavailable"],
+        serde_json::json!([
+            { "key": "data/tenant_id=acme/" },
+            { "key": "data/tenant_id=acme/x.parquet" }
+        ])
+    );
+    assert!(body.get("tail_unavailable").is_none(), "{body}");
+}

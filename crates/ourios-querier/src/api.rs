@@ -231,6 +231,11 @@ pub struct QueryResult {
     /// sorted. The result holds their records already in Parquet, not those
     /// still only in the tail. Empty when every tail was read.
     pub tail_unavailable: Vec<u32>,
+    /// RFC 0065 B17: what of the object store could not be read, sorted: a
+    /// partition prefix (ending in `/`) the store could not list, and the
+    /// keys of files published above the tail's cut. The result holds the
+    /// tail's records only. Empty when the store answered.
+    pub parquet_unavailable: Vec<String>,
     /// **Template-map acquisition bytes** (RFC 0033 §3.6, amending the
     /// pre-0033 audit-stream-only meaning): the total bytes fetched to
     /// obtain the body-rendering capability behind the returned `records`,
@@ -260,6 +265,16 @@ pub struct QueryResult {
     /// for a query that joined it, so summing it over queries counts each
     /// fetch once.
     pub bytes_fetched: u64,
+}
+
+impl QueryResult {
+    /// Whether every input was read: no tail named in
+    /// [`Self::tail_unavailable`], no object in [`Self::parquet_unavailable`]
+    /// (RFC 0065 B17).
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.tail_unavailable.is_empty() && self.parquet_unavailable.is_empty()
+    }
 }
 
 impl QueryResult {
@@ -325,6 +340,11 @@ pub enum QueryError {
     /// implementation specifics the public surface must not expose
     /// (hazard §4.6 / RFC0007.3).
     Storage { detail: String },
+    /// The object store could not be reached: neither a denial nor a
+    /// missing object, but a call that did not get an answer. A querier
+    /// with a tail answers from it instead (RFC 0065 §6.7); otherwise this
+    /// reads to a client exactly as [`Self::Storage`] does.
+    StoreUnavailable { detail: String },
     /// The query reads a column the principal may not read (RFC 0047
     /// §3.4 masking — a filter or aggregation on a content column). Names
     /// the column: it is configuration, not data.
@@ -360,7 +380,9 @@ impl std::fmt::Display for QueryError {
             // No `detail` here on purpose: the underlying engine
             // message would leak `DataFusion`/SQL specifics (§4.6).
             // The detail is preserved on the variant for `Debug`.
-            Self::Storage { .. } => write!(f, "failed to read storage"),
+            Self::Storage { .. } | Self::StoreUnavailable { .. } => {
+                write!(f, "failed to read storage")
+            }
             Self::Forbidden { column } => {
                 write!(f, "column `{column}` is not readable by this principal")
             }

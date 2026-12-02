@@ -427,8 +427,9 @@ fn rfc0021_7_cas_survives_object_store_0_14() {
 /// Scenario RFC0021.9 (phase 2b half) — quick-xml ignores retired.
 /// See `docs/rfcs/0021-datafusion-arrow-upgrade.md` §5.
 ///
-/// Every locked quick-xml is at least 0.41, and neither `deny.toml` nor
-/// either `osv-scanner.toml` still ignores RUSTSEC-2026-0194/0195.
+/// Every quick-xml in both the root and the fuzz lockfile is at least 0.41,
+/// and neither `deny.toml` nor either `osv-scanner.toml` still ignores
+/// RUSTSEC-2026-0194/0195.
 #[test]
 #[ignore = "RFC0021.9 phase 2b red — passes once object_store 0.14 brings quick-xml 0.41 and the ignores are removed"]
 fn rfc0021_9_quick_xml_ignores_are_retired() {
@@ -438,21 +439,23 @@ fn rfc0021_9_quick_xml_ignores_are_retired() {
         .expect("workspace root is two levels above CARGO_MANIFEST_DIR");
     let read = |file: &str| std::fs::read_to_string(root.join(file)).expect(file);
 
-    let lock = read("Cargo.lock");
-    let quick_xml: Vec<&str> = lock
-        .split("[[package]]")
-        .filter(|package| package.contains("name = \"quick-xml\""))
-        .filter_map(|package| package.lines().find_map(|l| l.strip_prefix("version = ")))
-        .collect();
-    assert!(!quick_xml.is_empty(), "quick-xml is locked");
-    for version in &quick_xml {
-        let minor: u32 = version
-            .trim_matches('"')
-            .split('.')
-            .nth(1)
-            .and_then(|m| m.parse().ok())
-            .expect("a 0.x version");
-        assert!(minor >= 41, "quick-xml {version} is below 0.41");
+    for lockfile in ["Cargo.lock", "fuzz/Cargo.lock"] {
+        let lock = read(lockfile);
+        let quick_xml: Vec<&str> = lock
+            .split("[[package]]")
+            .filter(|package| package.contains("name = \"quick-xml\""))
+            .filter_map(|package| package.lines().find_map(|l| l.strip_prefix("version = ")))
+            .collect();
+        assert!(!quick_xml.is_empty(), "{lockfile} locks quick-xml");
+        for version in &quick_xml {
+            let minor: u32 = version
+                .trim_matches('"')
+                .split('.')
+                .nth(1)
+                .and_then(|m| m.parse().ok())
+                .expect("a 0.x version");
+            assert!(minor >= 41, "{lockfile}: quick-xml {version} is below 0.41");
+        }
     }
     for file in ["deny.toml", "osv-scanner.toml", "fuzz/osv-scanner.toml"] {
         let text = read(file);

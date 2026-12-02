@@ -54,8 +54,8 @@
         "parquet"
       ],
       "groupName": "arrow + parquet",
-      "allowedVersions": "<60",
-      "description": "arrow and parquet share one version number and must move together (parquet 59.x pins arrow-* ^59.x), so a bump to either alone fails resolution. Renovate PR #776 did exactly that: parquet 59.2 to 59.3 while arrow-* stayed on 59.2, because this rule matched only arrow. Grouping them lands both in one PR. Held below 60 because DataFusion 55 pins arrow/parquet ^59.2; the next major is the RFC 0021 phase-2 pattern and lifts together with the DataFusion bump that requires it."
+      "allowedVersions": "<61",
+      "description": "arrow and parquet share one version number and must move together (parquet 59.x pins arrow-* ^59.x), so a bump to either alone fails resolution. Renovate PR #776 did exactly that: parquet 59.2 to 59.3 while arrow-* stayed on 59.2, because this rule matched only arrow. Grouping them lands both in one PR. Held below 61 because DataFusion 56 pins arrow/parquet ^60.1; 60.x patch and security releases flow, and the next major is the RFC 0021 phase-2 pattern and lifts together with the DataFusion bump that requires it."
     },
     {
       "matchManagers": [

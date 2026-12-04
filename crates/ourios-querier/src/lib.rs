@@ -134,14 +134,40 @@ pub(crate) use file_set::*;
 pub(crate) use stats::*;
 
 /// Map a `DataFusion` error to the Ourios-owned [`QueryError`] so
-/// no `datafusion`/`arrow` type crosses the public boundary (§4.6).
+/// no `datafusion`/`arrow` type crosses the public boundary (§4.6):
+/// [`QueryError::StoreUnavailable`] when an object-store call it carries
+/// got no answer (RFC 0065 §6.7), [`QueryError::Storage`] otherwise.
 // Takes the error by value so it drops in cleanly as
 // `.map_err(storage_err)`, which hands an owned error.
 #[allow(clippy::needless_pass_by_value)]
 fn storage_err(e: DataFusionError) -> QueryError {
-    QueryError::Storage {
-        detail: e.to_string(),
+    let detail = e.to_string();
+    if unanswered(&e) {
+        QueryError::StoreUnavailable { detail }
+    } else {
+        QueryError::Storage { detail }
     }
+}
+
+/// Whether the first object-store error in `e`'s source chain is one the
+/// backend gave no answer to: anything but a refusal or a missing object,
+/// as a listing's failure is classified. A decode or local error carries
+/// none, so it is never an outage.
+fn unanswered(e: &DataFusionError) -> bool {
+    use datafusion::object_store::Error;
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(error) = cause {
+        if let Some(store) = error.downcast_ref::<Error>() {
+            return !matches!(
+                store,
+                Error::PermissionDenied { .. }
+                    | Error::Unauthenticated { .. }
+                    | Error::NotFound { .. }
+            );
+        }
+        cause = error.source();
+    }
+    false
 }
 
 /// A `time_unix_nano` literal: the RFC 0005 column is
@@ -980,7 +1006,9 @@ impl Querier {
             .scan_resolved(ctx, urls.clone(), tail.as_ref(), scan)
             .await
         {
-            Err(e @ QueryError::Storage { .. }) if !last => {
+            Err(e @ (QueryError::Storage { .. } | QueryError::StoreUnavailable { .. }))
+                if !last =>
+            {
                 self.after_failed_scan(ctx, (e, &urls), (tail.as_ref(), rescan, unread))
                     .await
             }
@@ -1011,7 +1039,11 @@ impl Querier {
         match self.file_set_moved(ctx, rescan.scope, used).await {
             Ok(true) => Attempt::Stale,
             Ok(false) => Attempt::Done(Err(e)),
-            Err(QueryError::StoreUnavailable { .. }) if tail.is_some() => {
+            // Both the scan and the recheck found no store: an outage, not
+            // a refused or corrupt read, which stays a failure (§6.7).
+            Err(QueryError::StoreUnavailable { .. })
+                if tail.is_some() && matches!(e, QueryError::StoreUnavailable { .. }) =>
+            {
                 Attempt::Done(self.tail_alone(tail, rescan, unread).await)
             }
             Err(recheck) => Attempt::Done(Err(recheck)),

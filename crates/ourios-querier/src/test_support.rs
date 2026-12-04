@@ -382,6 +382,11 @@ impl Switch {
     pub(crate) fn deny(&self) {
         self.0.store(2, Ordering::SeqCst);
     }
+
+    /// The next call is refused, and the store is unreachable after it.
+    pub(crate) fn refuse_then_down(&self) {
+        self.0.store(3, Ordering::SeqCst);
+    }
 }
 
 /// A store that can go down, or deny every call, behind a [`Switch`].
@@ -403,7 +408,12 @@ impl OutageStore {
     }
 
     fn up(&self) -> Result<()> {
-        match self.switch.0.load(Ordering::SeqCst) {
+        let state = self
+            .switch
+            .0
+            .compare_exchange(3, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .unwrap_or_else(|state| state);
+        match state {
             0 => Ok(()),
             1 => Err(object_store::Error::Generic {
                 store: "outage",

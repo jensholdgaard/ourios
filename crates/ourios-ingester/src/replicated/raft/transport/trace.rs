@@ -137,7 +137,7 @@ impl Side {
     }
 }
 
-/// The gRPC status name semconv's `rpc.response.status_code` carries.
+/// The gRPC status name semconv's `rpc.status_code` carries.
 fn code_name(code: Code) -> &'static str {
     match code {
         Code::Ok => "OK",
@@ -252,7 +252,7 @@ impl<'a> Call<'a> {
             rpc.method = self.method,
             server.address = host,
             server.port = port,
-            rpc.response.status_code = tracing::field::Empty,
+            rpc.status_code = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
             error.type = tracing::field::Empty,
         )
@@ -274,7 +274,7 @@ impl<'a> Call<'a> {
         let failed = self.side.fails(code);
         match &self.span {
             Some(span) => {
-                span.record("rpc.response.status_code", name);
+                span.record("rpc.status_code", name);
                 if failed {
                     ourios_core::telemetry::record_span_error(span, name);
                 }
@@ -288,7 +288,7 @@ impl<'a> Call<'a> {
         let mut attributes = vec![
             KeyValue::new("rpc.system.name", "grpc"),
             KeyValue::new("rpc.method", self.method),
-            KeyValue::new("rpc.response.status_code", name),
+            KeyValue::new("rpc.status_code", name),
         ];
         if failed {
             attributes.push(KeyValue::new(ourios_core::telemetry::ERROR_TYPE, name));

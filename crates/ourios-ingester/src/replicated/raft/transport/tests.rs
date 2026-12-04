@@ -389,9 +389,9 @@ pub(super) fn peer_spans(exporter: &InMemorySpanExporter) -> Vec<SpanData> {
 }
 
 /// A span's name, `rpc.system.name`, `rpc.method` and
-/// `rpc.response.status_code`.
+/// `rpc.status_code`.
 fn rpc_of(span: &SpanData) -> (String, [Option<String>; 3]) {
-    let keys = ["rpc.system.name", "rpc.method", "rpc.response.status_code"];
+    let keys = ["rpc.system.name", "rpc.method", "rpc.status_code"];
     (span.name.to_string(), keys.map(|key| attr(span, key)))
 }
 
@@ -703,7 +703,7 @@ async fn three_nodes_replicate_through_stream_append() {
         spans.iter().any(|s| {
             s.span_kind == kind
                 && s.name == "ourios.wal.v1.Replication/StreamAppend"
-                && attr(s, "rpc.response.status_code").as_deref() == Some("OK")
+                && attr(s, "rpc.status_code").as_deref() == Some("OK")
         })
     };
     assert!(streamed_ok(SpanKind::Client), "{spans:?}");
@@ -1076,7 +1076,7 @@ async fn a_forward_span_records_the_calls_own_status() {
     let codes: Vec<_> = peer_spans(&exporter)
         .iter()
         .filter(|span| span.span_kind == SpanKind::Client)
-        .map(|span| attr(span, "rpc.response.status_code"))
+        .map(|span| attr(span, "rpc.status_code"))
         .collect();
     let expected = ["FAILED_PRECONDITION", "DEADLINE_EXCEEDED"].map(|c| Some(c.to_owned()));
     assert_eq!(codes, expected);

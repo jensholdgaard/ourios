@@ -300,7 +300,7 @@ async fn a_denied_call_records_its_server_span() {
     let spans = peer_spans(&exporter);
     let server = of_kind(&spans, &SpanKind::Server);
     assert_eq!(
-        attr(&server, "rpc.response.status_code").as_deref(),
+        attr(&server, "rpc.status_code").as_deref(),
         Some("PERMISSION_DENIED")
     );
     assert_child_of_client(&spans);

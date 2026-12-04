@@ -66,10 +66,42 @@ fn logged_in(seq: u64) -> MinedRecord {
 }
 
 /// A tail serving rows 10 to 12 and naming one file published above its
-/// cut, with the definition of their template; with a switch, it takes the
-/// store down as it reads, after the listing.
-#[derive(Debug, Default)]
-struct Tail(std::sync::Mutex<Option<Switch>>);
+/// cut, with the definition of their template; once armed with a switch, it
+/// acts on the store as it reads, after the listing.
+#[derive(Debug)]
+struct Tail {
+    switch: std::sync::Mutex<Option<Switch>>,
+    /// What the read does to the store.
+    on_read: fn(&Switch),
+    /// Names no published file, so nothing is listed again before the scan.
+    quiet: bool,
+}
+
+impl Default for Tail {
+    fn default() -> Self {
+        Self {
+            switch: std::sync::Mutex::default(),
+            on_read: Switch::down,
+            quiet: false,
+        }
+    }
+}
+
+impl Tail {
+    fn quiet() -> Self {
+        Self {
+            quiet: true,
+            ..Self::default()
+        }
+    }
+
+    fn arm(&self, switch: Switch) {
+        *self
+            .switch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(switch);
+    }
+}
 
 impl std::fmt::Debug for Switch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -89,17 +121,22 @@ impl TailSource for Tail {
         _: Option<(u64, u64)>,
     ) -> TailFuture<'a, TailRead> {
         if let Some(switch) = self
-            .0
+            .switch
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
         {
-            switch.down();
+            (self.on_read)(switch);
         }
+        let published = if self.quiet {
+            Vec::new()
+        } else {
+            vec![PUBLISHED.to_owned()]
+        };
         Box::pin(async {
             let rows: Vec<_> = (10..13).map(logged_in).collect();
             Ok(TailRead {
-                published: vec![PUBLISHED.to_owned()],
+                published,
                 pages: vec![ourios_parquet::ipc::encode(&rows).expect("encode")],
                 templates: vec![TailTemplate {
                     template_id: 1,
@@ -272,22 +309,24 @@ async fn a_denied_listing_is_not_an_outage() {
     assert!(matches!(error, QueryError::Storage { .. }), "{error:?}");
 }
 
+/// `true | count` through a store that `tail` takes down as it reads,
+/// after the listing.
+async fn count_through_a_mid_read_outage(tail: Tail) -> QueryResult {
+    let tail = Arc::new(tail);
+    let (_bucket, querier, switch) =
+        outage(Tailing::Read(Arc::clone(&tail) as Arc<dyn TailSource>));
+    tail.arm(switch);
+    run(&querier, "true | count", QueryOptions::default())
+        .await
+        .expect("a partial answer")
+}
+
 /// The store going down after the listing, before the files published
 /// since are listed again, still leaves the tail to answer, the Parquet
 /// named as unavailable.
 #[tokio::test]
 async fn an_outage_during_the_relisting_keeps_the_tail_rows() {
-    let tail = Arc::new(Tail::default());
-    let (_bucket, querier, switch) =
-        outage(Tailing::Read(Arc::clone(&tail) as Arc<dyn TailSource>));
-    *tail
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(switch);
-
-    let result = run(&querier, "true | count", QueryOptions::default())
-        .await
-        .expect("a partial answer");
+    let result = count_through_a_mid_read_outage(Tail::default()).await;
 
     assert_eq!(
         result.aggregate.expect("count")[0].count,
@@ -295,6 +334,21 @@ async fn an_outage_during_the_relisting_keeps_the_tail_rows() {
         "the tail's rows"
     );
     assert_eq!(result.parquet_unavailable, ["data/tenant_id=a/", PUBLISHED]);
+}
+
+/// The store going down after the listing, with nothing published since
+/// to list again, fails the Parquet scan: the tail still answers, the
+/// Parquet named as unavailable.
+#[tokio::test]
+async fn an_outage_during_the_scan_keeps_the_tail_rows() {
+    let result = count_through_a_mid_read_outage(Tail::quiet()).await;
+
+    assert_eq!(
+        result.aggregate.expect("count")[0].count,
+        3,
+        "the tail's rows"
+    );
+    assert_eq!(result.parquet_unavailable, ["data/tenant_id=a/"]);
 }
 
 /// During an outage `body ==` resolves against the tail's definitions
@@ -309,10 +363,7 @@ async fn during_an_outage_body_equality_resolves_against_the_tails_templates() {
         let tail = Arc::new(Tail::default());
         let (_bucket, querier, switch) =
             outage(Tailing::Read(Arc::clone(&tail) as Arc<dyn TailSource>));
-        *tail
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(switch);
+        tail.arm(switch);
 
         let result = run(
             &querier,
@@ -329,4 +380,73 @@ async fn during_an_outage_body_equality_resolves_against_the_tails_templates() {
         );
         assert_eq!(result.parquet_unavailable, ["data/tenant_id=a/", PUBLISHED]);
     }
+}
+
+/// A scan error is an outage only when an object-store call it carries got
+/// no answer: a refused or missing object, or a decode failure, is not.
+#[test]
+fn only_an_unanswered_store_call_fails_a_scan_as_unavailable() {
+    use datafusion::error::DataFusionError;
+    use datafusion::object_store::Error;
+
+    let generic = || Error::Generic {
+        store: "test",
+        source: "unreachable".into(),
+    };
+    let cases = [
+        (DataFusionError::ObjectStore(Box::new(generic())), true),
+        (DataFusionError::External(Box::new(generic())), true),
+        (
+            DataFusionError::ObjectStore(Box::new(Error::PermissionDenied {
+                path: "k".to_owned(),
+                source: "denied".into(),
+            })),
+            false,
+        ),
+        (
+            DataFusionError::ObjectStore(Box::new(Error::NotFound {
+                path: "k".to_owned(),
+                source: "gone".into(),
+            })),
+            false,
+        ),
+        (
+            DataFusionError::ParquetError(Box::new(
+                datafusion::parquet::errors::ParquetError::General("corrupt".to_owned()),
+            )),
+            false,
+        ),
+    ];
+    for (error, outage) in cases {
+        let shown = error.to_string();
+        let classified = crate::storage_err(error);
+        assert_eq!(
+            matches!(classified, QueryError::StoreUnavailable { .. }),
+            outage,
+            "{shown}"
+        );
+    }
+}
+
+/// A scan the store refuses is not an outage, even when the store is
+/// unreachable by the time the file set is checked again: the query fails
+/// rather than answering from the tail.
+#[tokio::test]
+async fn a_scan_the_store_refuses_fails_rather_than_answering_from_the_tail() {
+    let tail = Arc::new(Tail {
+        on_read: Switch::refuse_then_down,
+        ..Tail::quiet()
+    });
+    let (_bucket, querier, switch) =
+        outage(Tailing::Read(Arc::clone(&tail) as Arc<dyn TailSource>));
+    tail.arm(switch);
+
+    let error = run(&querier, "true | count", QueryOptions::default())
+        .await
+        .expect_err("a refused read fails");
+
+    assert!(
+        !matches!(error, QueryError::Incomplete { .. }),
+        "no tail answer: {error:?}"
+    );
 }

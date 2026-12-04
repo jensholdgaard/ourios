@@ -220,12 +220,15 @@ impl Peers {
     }
 
     /// The address of and a channel to `node_id`, or why it cannot be
-    /// reached, with the tracing its calls record under.
+    /// reached and its configured address, with the tracing its calls
+    /// record under.
     fn reach(&self, node_id: &str) -> (tail::Reach, Tracing) {
+        let configured = self.addresses.contains_key(node_id);
         let (addr, channel) = self.resolve(node_id);
-        let reach = channel
-            .map(|channel| (addr, channel))
-            .map_err(|e| e.to_string());
+        let reach = match channel {
+            Ok(channel) => Ok((addr, channel)),
+            Err(e) => Err((configured.then_some(addr), e.to_string())),
+        };
         (reach, self.tracing.clone())
     }
 

@@ -323,3 +323,32 @@ async fn a_target_served_later_keeps_the_admitted_clients() {
         assert_eq!(peers.tail("n1", query(), PATIENCE).await, expected);
     }
 }
+
+/// A tail peer that cannot be reached at all, here one with no address,
+/// still leaves a failed client span under the caller's span (RFC 0065
+/// §6.9), so the trace says which peer the read could not ask.
+#[tokio::test]
+async fn an_unreached_tail_peer_records_a_failed_client_span() {
+    use opentelemetry::trace::{SpanKind, TraceContextExt as _};
+    use tracing::Instrument as _;
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+
+    use crate::replicated::raft::transport::tests::{attr, capture, of_kind, peer_spans};
+
+    let (exporter, tracing, _guard) = capture();
+    let peers = Peers::traced_by(tracing);
+    let caller = tracing::info_span!("query");
+    let parent = caller.context().span().span_context().span_id();
+    let outcome = peers.tail("n1", query(), PATIENCE).instrument(caller).await;
+    assert!(matches!(outcome, Outcome::Unreached(_)), "{outcome:?}");
+
+    let client = of_kind(&peer_spans(&exporter), &SpanKind::Client);
+    assert_eq!(client.name, TAIL.trim_start_matches('/'));
+    assert_eq!(attr(&client, "error.type").as_deref(), Some("UNAVAILABLE"));
+    assert_eq!(
+        attr(&client, "server.address"),
+        None,
+        "a node id is no address"
+    );
+    assert_eq!(client.parent_span_id, parent);
+}

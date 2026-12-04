@@ -351,8 +351,8 @@ pub enum Outcome<T> {
 }
 
 /// Where a call goes: the peer's address and a channel to it, or why it
-/// cannot be reached.
-pub(super) type Reach = Result<(String, Channel), String>;
+/// cannot be reached and its address, if it has one.
+pub(super) type Reach = Result<(String, Channel), (Option<String>, String)>;
 
 /// One of the two tail calls: where it goes, what it sends, and what its
 /// answer is read as.
@@ -419,7 +419,10 @@ pub(super) async fn traced<Q: TailCall>(
     let (path, request) = (Q::PATH, query.request());
     let (addr, channel) = match reach {
         Ok(reached) => reached,
-        Err(why) => return Outcome::Unreached(why),
+        Err((addr, why)) => {
+            Call::unreached(tracing, path, addr.as_deref().map(Peer::parse));
+            return Outcome::Unreached(why);
+        }
     };
     let trace = Call::client(tracing, path, Peer::parse(&addr), true);
     let asking = call::<Q::Request, Q::Response>(channel, (path, request), patience);

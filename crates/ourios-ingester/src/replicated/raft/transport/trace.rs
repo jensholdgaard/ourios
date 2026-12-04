@@ -196,6 +196,14 @@ impl<'a> Call<'a> {
         .traced(traced)
     }
 
+    /// A call to `peer` that could not be sent: recorded as a failed
+    /// client span, as one whose connection fails is.
+    pub(super) fn unreached(tracing: Tracing, path: &'static str, peer: Option<Peer<'a>>) {
+        Self::open(tracing, (Side::Client, Context::current()), path, peer)
+            .traced(true)
+            .finish(Code::Unavailable);
+    }
+
     /// A call from a peer whose trace context is `parent`.
     pub(super) fn server(
         tracing: Tracing,

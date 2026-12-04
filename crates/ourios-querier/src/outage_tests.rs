@@ -278,22 +278,27 @@ async fn a_denied_listing_is_not_an_outage() {
     assert!(matches!(error, QueryError::Storage { .. }), "{error:?}");
 }
 
-/// The store going down after the listing, before the files published
-/// since are listed again, still leaves the tail to answer, the Parquet
-/// named as unavailable.
-#[tokio::test]
-async fn an_outage_during_the_relisting_keeps_the_tail_rows() {
-    let tail = Arc::new(Tail::default());
+/// `true | count` through a store that `tail` takes down as it reads,
+/// after the listing.
+async fn count_through_a_mid_read_outage(tail: Tail) -> QueryResult {
+    let tail = Arc::new(tail);
     let (_bucket, querier, switch) =
         outage(Tailing::Read(Arc::clone(&tail) as Arc<dyn TailSource>));
     *tail
         .0
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(switch);
-
-    let result = run(&querier, "true | count", QueryOptions::default())
+    run(&querier, "true | count", QueryOptions::default())
         .await
-        .expect("a partial answer");
+        .expect("a partial answer")
+}
+
+/// The store going down after the listing, before the files published
+/// since are listed again, still leaves the tail to answer, the Parquet
+/// named as unavailable.
+#[tokio::test]
+async fn an_outage_during_the_relisting_keeps_the_tail_rows() {
+    let result = count_through_a_mid_read_outage(Tail::default()).await;
 
     assert_eq!(
         result.aggregate.expect("count")[0].count,
@@ -308,17 +313,7 @@ async fn an_outage_during_the_relisting_keeps_the_tail_rows() {
 /// Parquet named as unavailable.
 #[tokio::test]
 async fn an_outage_during_the_scan_keeps_the_tail_rows() {
-    let tail = Arc::new(Tail(std::sync::Mutex::default(), true));
-    let (_bucket, querier, switch) =
-        outage(Tailing::Read(Arc::clone(&tail) as Arc<dyn TailSource>));
-    *tail
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(switch);
-
-    let result = run(&querier, "true | count", QueryOptions::default())
-        .await
-        .expect("a partial answer");
+    let result = count_through_a_mid_read_outage(Tail(std::sync::Mutex::default(), true)).await;
 
     assert_eq!(
         result.aggregate.expect("count")[0].count,

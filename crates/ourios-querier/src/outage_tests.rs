@@ -67,9 +67,10 @@ fn logged_in(seq: u64) -> MinedRecord {
 
 /// A tail serving rows 10 to 12 and naming one file published above its
 /// cut, with the definition of their template; with a switch, it takes the
-/// store down as it reads, after the listing.
+/// store down as it reads, after the listing. With `true`, it names no
+/// published file, so nothing is listed again before the scan.
 #[derive(Debug, Default)]
-struct Tail(std::sync::Mutex<Option<Switch>>);
+struct Tail(std::sync::Mutex<Option<Switch>>, bool);
 
 impl std::fmt::Debug for Switch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -96,10 +97,15 @@ impl TailSource for Tail {
         {
             switch.down();
         }
+        let published = if self.1 {
+            Vec::new()
+        } else {
+            vec![PUBLISHED.to_owned()]
+        };
         Box::pin(async {
             let rows: Vec<_> = (10..13).map(logged_in).collect();
             Ok(TailRead {
-                published: vec![PUBLISHED.to_owned()],
+                published,
                 pages: vec![ourios_parquet::ipc::encode(&rows).expect("encode")],
                 templates: vec![TailTemplate {
                     template_id: 1,
@@ -295,6 +301,31 @@ async fn an_outage_during_the_relisting_keeps_the_tail_rows() {
         "the tail's rows"
     );
     assert_eq!(result.parquet_unavailable, ["data/tenant_id=a/", PUBLISHED]);
+}
+
+/// The store going down after the listing, with nothing published since
+/// to list again, fails the Parquet scan: the tail still answers, the
+/// Parquet named as unavailable.
+#[tokio::test]
+async fn an_outage_during_the_scan_keeps_the_tail_rows() {
+    let tail = Arc::new(Tail(std::sync::Mutex::default(), true));
+    let (_bucket, querier, switch) =
+        outage(Tailing::Read(Arc::clone(&tail) as Arc<dyn TailSource>));
+    *tail
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(switch);
+
+    let result = run(&querier, "true | count", QueryOptions::default())
+        .await
+        .expect("a partial answer");
+
+    assert_eq!(
+        result.aggregate.expect("count")[0].count,
+        3,
+        "the tail's rows"
+    );
+    assert_eq!(result.parquet_unavailable, ["data/tenant_id=a/"]);
 }
 
 /// During an outage `body ==` resolves against the tail's definitions

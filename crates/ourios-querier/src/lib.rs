@@ -491,6 +491,21 @@ impl Rendering {
     }
 }
 
+// By hand: a derive would require `F: Clone`, and only its reference is.
+impl<F> Clone for ScanAttempt<'_, F> {
+    fn clone(&self) -> Self {
+        Self {
+            scope: self.scope,
+            terminal: self.terminal.clone(),
+            acquired: self.acquired.clone(),
+            body: self.body,
+            build_filter: self.build_filter,
+            last: self.last,
+            outage: self.outage,
+        }
+    }
+}
+
 /// How one [`ScanAttempt`] ended.
 enum Attempt {
     Done(Result<QueryResult, QueryError>),
@@ -960,13 +975,14 @@ impl Querier {
         scan.outage = urls.is_none();
         let urls = urls.unwrap_or_default();
         let parquet_unread = tail::unreachable_parquet(scan.outage, scope.prefix, tail.as_ref());
-        match self.scan_resolved(ctx, urls.clone(), tail, scan).await {
+        let rescan = scan.clone();
+        match self
+            .scan_resolved(ctx, urls.clone(), tail.as_ref(), scan)
+            .await
+        {
             Err(e @ QueryError::Storage { .. }) if !last => {
-                match self.file_set_moved(ctx, scope, &urls).await {
-                    Ok(true) => Attempt::Stale,
-                    Ok(false) => Attempt::Done(Err(e)),
-                    Err(recheck) => Attempt::Done(Err(recheck)),
-                }
+                self.after_failed_scan(ctx, (e, &urls), (tail.as_ref(), rescan, unread))
+                    .await
             }
             outcome => Attempt::Done(outcome.map(|mut result| {
                 result.tail_unavailable = unread;
@@ -974,6 +990,60 @@ impl Querier {
                 result
             })),
         }
+    }
+
+    /// After the scan of `used` failed with the storage error `e`: a stale
+    /// resolution worth another attempt when the file set has moved, the
+    /// `tail` alone when the store has gone down since the listing (RFC 0065
+    /// §6.7), and `e` otherwise.
+    async fn after_failed_scan<F>(
+        &self,
+        ctx: &SessionContext,
+        (e, used): (QueryError, &[ListingTableUrl]),
+        (tail, rescan, unread): (Option<&tail::TailRead>, ScanAttempt<'_, F>, Vec<u32>),
+    ) -> Attempt
+    where
+        F: Fn(
+            datafusion::dataframe::DataFrame,
+            Option<&TemplateRegistry>,
+        ) -> Result<Option<datafusion::dataframe::DataFrame>, QueryError>,
+    {
+        match self.file_set_moved(ctx, rescan.scope, used).await {
+            Ok(true) => Attempt::Stale,
+            Ok(false) => Attempt::Done(Err(e)),
+            Err(QueryError::StoreUnavailable { .. }) if tail.is_some() => {
+                Attempt::Done(self.tail_alone(tail, rescan, unread).await)
+            }
+            Err(recheck) => Attempt::Done(Err(recheck)),
+        }
+    }
+
+    /// The answer from the `tail` rows alone, once the store has gone down
+    /// after the listing (RFC 0065 §6.7): rendered from the tail's
+    /// definitions, on a session of its own, as the failed scan's may hold
+    /// its tables, and naming the Parquet and the `unread` groups (B17).
+    async fn tail_alone<F>(
+        &self,
+        tail: Option<&tail::TailRead>,
+        scan: ScanAttempt<'_, F>,
+        unread: Vec<u32>,
+    ) -> Result<QueryResult, QueryError>
+    where
+        F: Fn(
+            datafusion::dataframe::DataFrame,
+            Option<&TemplateRegistry>,
+        ) -> Result<Option<datafusion::dataframe::DataFrame>, QueryError>,
+    {
+        let prefix = scan.scope.prefix;
+        let scan = ScanAttempt {
+            outage: true,
+            ..scan
+        };
+        let ctx = crate::exec::session();
+        let mut result = self.scan_resolved(&ctx, Vec::new(), tail, scan).await?;
+        result.tail_unavailable = unread;
+        result.parquet_unavailable = tail::unreachable_parquet(true, prefix, tail);
+        Ok(result)
     }
 
     /// The live files of `scope`, or `None` when the store cannot list them
@@ -1014,7 +1084,7 @@ impl Querier {
         &self,
         ctx: &SessionContext,
         urls: Vec<ListingTableUrl>,
-        tail: Option<tail::TailRead>,
+        tail: Option<&tail::TailRead>,
         scan: ScanAttempt<'_, F>,
     ) -> Result<QueryResult, QueryError>
     where
@@ -1033,7 +1103,7 @@ impl Querier {
             ..
         } = scan;
         let tenant = scope.tenant;
-        let tail_rows = match &tail {
+        let tail_rows = match tail {
             Some(read) => tail::batches(read, &self.promoted)?,
             None => Vec::new(),
         };
@@ -1041,7 +1111,7 @@ impl Querier {
             return Ok(empty_result(terminal.aggregate()));
         }
         let (rendering, registry) = self
-            .after_tail_read(ctx, tenant, tail.as_ref(), (acquired, body, outage))
+            .after_tail_read(ctx, tenant, tail, (acquired, body, outage))
             .await?;
         let files_opened = urls.len() as u64;
         let inputs = self.scan_inputs(ctx, urls, tail_rows, tenant).await?;

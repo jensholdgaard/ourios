@@ -7488,7 +7488,7 @@ Used by:
 - `opentelemetry_sdk` 0.32.1 — <https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-sdk>
 - `pastey` 0.2.3 — <https://github.com/as1100k/pastey>
 - `pin-project-internal` 1.1.13 — <https://github.com/taiki-e/pin-project>
-- `pin-project-lite` 0.2.17 — <https://github.com/taiki-e/pin-project-lite>
+- `pin-project-lite` 0.2.19 — <https://github.com/taiki-e/pin-project-lite>
 - `pin-project` 1.1.13 — <https://github.com/taiki-e/pin-project>
 - `portable-atomic-util` 0.2.8 — <https://github.com/taiki-e/portable-atomic-util>
 - `portable-atomic` 1.13.1 — <https://github.com/taiki-e/portable-atomic>

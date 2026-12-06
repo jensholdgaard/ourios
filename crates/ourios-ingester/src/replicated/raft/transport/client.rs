@@ -43,7 +43,9 @@ use super::links::{Link, Links};
 use super::propose;
 use super::read_index;
 use super::tail;
-use super::trace::{Call, Carried, Peer, StreamCall, Traced, Tracing, inject_current};
+use super::trace::{
+    Call, CallDuration, Carried, Peer, StreamCall, Traced, Tracing, inject_current,
+};
 use super::wire::{
     AppendRequest, AppendResponse, MAX_MESSAGE_BYTES, Malformed, Pieces, Recipient, Reply,
     SnapshotRequest, StreamAppendResponse, WireSnapshotResponse, WireVoteRequest, WireVoteResponse,
@@ -77,6 +79,8 @@ pub struct Peers {
     channels: Arc<Mutex<HashMap<String, Channel>>>,
     pub(super) links: Links,
     tracing: Tracing,
+    /// Where the tail calls' durations are recorded (RFC 0065 §6.9).
+    tail_duration: CallDuration,
     security: Security,
 }
 
@@ -109,6 +113,7 @@ impl Peers {
             channels: Arc::default(),
             links: Links::new(),
             tracing: Tracing::default(),
+            tail_duration: CallDuration::default(),
             security,
         }
     }
@@ -133,6 +138,15 @@ impl Peers {
         Self {
             tracing,
             ..Self::plaintext()
+        }
+    }
+
+    /// The pool, its tail calls measured on `meter`.
+    #[cfg(test)]
+    pub(super) fn timed_by(self, meter: &opentelemetry::metrics::Meter) -> Self {
+        Self {
+            tail_duration: CallDuration::on(meter),
+            ..self
         }
     }
 
@@ -216,7 +230,8 @@ impl Peers {
         query: Q,
         patience: Duration,
     ) -> tail::Outcome<Q::Answer> {
-        tail::traced(self.reach(node_id), &query, patience).await
+        let (reach, tracing) = self.reach(node_id);
+        tail::traced((reach, tracing, &self.tail_duration), &query, patience).await
     }
 
     /// The address of and a channel to `node_id`, or why it cannot be

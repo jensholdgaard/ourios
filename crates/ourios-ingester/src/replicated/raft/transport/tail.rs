@@ -35,7 +35,7 @@ use tonic::{Code, Request, Status};
 use tonic_prost::ProstCodec;
 
 use super::VERSION;
-use super::trace::{Call, Peer, Traced, Tracing, inject_current};
+use super::trace::{Call, CallDuration, Peer, Traced, Tracing, inject_current};
 use super::wire::MAX_MESSAGE_BYTES;
 
 pub use gate::Clients;
@@ -412,7 +412,7 @@ impl From<TailScanResponse> for ScanPage {
 /// Send `request` to `path` on the peer `reach` names within `patience`,
 /// under its gRPC client span, the answer read as `answer` says.
 pub(super) async fn traced<Q: TailCall>(
-    (reach, tracing): (Reach, Tracing),
+    (reach, tracing, duration): (Reach, Tracing, &CallDuration),
     query: &Q,
     patience: Duration,
 ) -> Outcome<Q::Answer> {
@@ -420,11 +420,11 @@ pub(super) async fn traced<Q: TailCall>(
     let (addr, channel) = match reach {
         Ok(reached) => reached,
         Err((addr, why)) => {
-            Call::unreached(tracing, path, addr.as_deref().map(Peer::parse));
+            Call::unreached((tracing, duration), path, addr.as_deref().map(Peer::parse));
             return Outcome::Unreached(why);
         }
     };
-    let trace = Call::client(tracing, path, Peer::parse(&addr), true);
+    let trace = Call::client(tracing, path, Peer::parse(&addr), true).measured(duration);
     let asking = call::<Q::Request, Q::Response>(channel, (path, request), patience);
     let (outcome, code) = tracing::Instrument::instrument(asking, trace.span()).await;
     trace.finish(code);

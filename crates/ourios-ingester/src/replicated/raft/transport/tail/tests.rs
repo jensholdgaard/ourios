@@ -352,3 +352,34 @@ async fn an_unreached_tail_peer_records_a_failed_client_span() {
     );
     assert_eq!(client.parent_span_id, parent);
 }
+
+/// Every tail call is measured on `rpc.client.call.duration` (RFC 0065
+/// §6.9): an answered one by its method and `OK`, one to a peer it cannot
+/// reach as failed with `UNAVAILABLE`.
+#[tokio::test]
+async fn each_tail_call_is_measured_on_the_rpc_client_duration() {
+    use crate::replicated::raft::telemetry::tests::Reader;
+
+    let reader = Reader::new();
+    let (peers, _serving) = node(Fake(Ok(point())), Clients::anyone());
+    let peers = peers.timed_by(&reader.meter());
+    assert_eq!(
+        peers.tail("n1", query(), PATIENCE).await,
+        Outcome::Answered(point())
+    );
+    let unreached = peers.tail("n2", query(), PATIENCE).await;
+    assert!(matches!(unreached, Outcome::Unreached(_)), "{unreached:?}");
+
+    let method = TAIL.trim_start_matches('/');
+    let counts = reader.counts("rpc.client.call.duration");
+    let failed: Vec<String> = ["UNAVAILABLE", method, "UNAVAILABLE", "grpc"]
+        .map(str::to_owned)
+        .to_vec();
+    assert!(counts.contains(&(failed, 1)), "{counts:?}");
+    let answered = counts
+        .iter()
+        .filter(|(values, _)| values[..3] == [method, "OK", "grpc"])
+        .map(|(_, count)| count)
+        .sum::<u64>();
+    assert_eq!(answered, 1, "{counts:?}");
+}

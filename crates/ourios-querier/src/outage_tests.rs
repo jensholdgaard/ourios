@@ -397,6 +397,9 @@ async fn during_an_outage_body_equality_resolves_against_the_tails_templates() {
 /// A scan error is an outage only when an object-store call it carries got
 /// no answer: a refused or missing object, or a decode failure, is not.
 #[test]
+#[ignore = "superseded: a Generic error is an outage only when no response came back (#1473, \
+            maintainer decision 2026-12-06); see \
+            only_a_scan_call_that_got_no_response_fails_as_unavailable"]
 fn only_an_unanswered_store_call_fails_a_scan_as_unavailable() {
     use datafusion::error::DataFusionError;
     use datafusion::object_store::Error;
@@ -461,4 +464,57 @@ async fn a_scan_the_store_refuses_fails_rather_than_answering_from_the_tail() {
         !matches!(error, QueryError::Incomplete { .. }),
         "no tail answer: {error:?}"
     );
+}
+
+/// A scan error is an outage only when an object-store call in it got no
+/// response (#1473): an answered error, whatever its status, a refusal,
+/// a missing object and a decode failure are not.
+#[test]
+fn only_a_scan_call_that_got_no_response_fails_as_unavailable() {
+    use datafusion::error::DataFusionError;
+    use datafusion::object_store::Error;
+    use datafusion::object_store::client::{HttpError, HttpErrorKind};
+
+    let generic = |source: Box<dyn std::error::Error + Send + Sync>| Error::Generic {
+        store: "test",
+        source,
+    };
+    let unreached = || {
+        generic(Box::new(HttpError::new(
+            HttpErrorKind::Connect,
+            std::io::Error::other("refused"),
+        )))
+    };
+    let cases = [
+        (DataFusionError::ObjectStore(Box::new(unreached())), true),
+        (DataFusionError::External(Box::new(unreached())), true),
+        (
+            DataFusionError::ObjectStore(Box::new(generic(
+                "Server returned non-2xx status code: 409".into(),
+            ))),
+            false,
+        ),
+        (
+            DataFusionError::ObjectStore(Box::new(Error::PermissionDenied {
+                path: "k".to_owned(),
+                source: "denied".into(),
+            })),
+            false,
+        ),
+        (
+            DataFusionError::ParquetError(Box::new(
+                datafusion::parquet::errors::ParquetError::General("corrupt".to_owned()),
+            )),
+            false,
+        ),
+    ];
+    for (error, outage) in cases {
+        let shown = error.to_string();
+        let classified = crate::storage_err(error);
+        assert_eq!(
+            matches!(classified, QueryError::StoreUnavailable { .. }),
+            outage,
+            "{shown}"
+        );
+    }
 }

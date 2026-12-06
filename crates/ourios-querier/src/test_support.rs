@@ -417,7 +417,10 @@ impl OutageStore {
             0 => Ok(()),
             1 => Err(object_store::Error::Generic {
                 store: "outage",
-                source: "the object store is unreachable".into(),
+                source: Box::new(object_store::client::HttpError::new(
+                    object_store::client::HttpErrorKind::Connect,
+                    std::io::Error::other("the object store is unreachable"),
+                )),
             }),
             _ => Err(object_store::Error::PermissionDenied {
                 path: String::new(),

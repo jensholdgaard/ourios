@@ -616,23 +616,42 @@ fn read_store_manifests(
     result.map(|()| read)
 }
 
-/// A listing's failure: [`QueryError::StoreUnavailable`] when the backend
-/// gave no answer, [`QueryError::Storage`] when it refused the credentials
-/// or held no such object, or the failure was local (the bridge runtime,
-/// the configuration), which no outage explains (RFC 0065 §6.7). An
-/// outage shows first at the listing, which precedes every manifest read.
+/// A listing's failure: [`QueryError::StoreUnavailable`] when the call got
+/// no response ([`got_no_response`]), [`QueryError::Storage`] when the
+/// store answered with an error or the failure was local, which no outage
+/// explains (RFC 0065 §6.7). An outage shows first at the listing, which
+/// precedes every manifest read.
 pub(crate) fn store_failure(detail: String, e: &ourios_parquet::StoreError) -> QueryError {
-    use datafusion::object_store::Error;
-    use ourios_parquet::StoreError;
     match e {
-        StoreError::Backend(
-            Error::PermissionDenied { .. } | Error::Unauthenticated { .. } | Error::NotFound { .. },
-        ) => QueryError::Storage { detail },
-        StoreError::Backend(_) => QueryError::StoreUnavailable { detail },
-        // A local failure (the bridge runtime, the configuration), or one
-        // a later store adds: never an outage.
+        ourios_parquet::StoreError::Backend(backend) if got_no_response(backend) => {
+            QueryError::StoreUnavailable { detail }
+        }
+        // An answered error, whatever its status, or a local failure (the
+        // bridge runtime, the configuration): never an outage.
         _ => QueryError::Storage { detail },
     }
+}
+
+/// Whether an object-store call in `error`'s source chain got no response:
+/// it failed connecting, sending, in time or midway. Only such a call
+/// shows the store unreachable (RFC 0065 §6.7); an answered error, a 5xx
+/// after retries included, is a failure the store reported (#1473).
+pub(crate) fn got_no_response(error: &(dyn std::error::Error + 'static)) -> bool {
+    use datafusion::object_store::client::{HttpError, HttpErrorKind};
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if let Some(http) = error.downcast_ref::<HttpError>() {
+            return matches!(
+                http.kind(),
+                HttpErrorKind::Connect
+                    | HttpErrorKind::Request
+                    | HttpErrorKind::Timeout
+                    | HttpErrorKind::Interrupted
+            );
+        }
+        cause = error.source();
+    }
+    false
 }
 
 fn manifest_error(key: &str, e: &ManifestError) -> QueryError {
@@ -1761,6 +1780,9 @@ mod tests {
     /// denial, a missing object, or a local bridge or configuration
     /// failure is a storage error, never answered from the tail.
     #[test]
+    #[ignore = "superseded: a Generic error is an outage only when no response came back \
+                (#1473, maintainer decision 2026-12-06); see \
+                only_a_call_that_got_no_response_is_an_outage"]
     fn only_an_unanswered_backend_call_is_an_outage() {
         use ourios_parquet::StoreError;
 
@@ -1780,6 +1802,51 @@ mod tests {
             (StoreError::Backend(generic()), true),
             (StoreError::Backend(denied), false),
             (StoreError::Backend(missing), false),
+            (StoreError::Config("no bucket".to_owned()), false),
+            (StoreError::Runtime(std::io::Error::other("bridge")), false),
+        ];
+        for (error, outage) in cases {
+            let failure = super::store_failure(String::new(), &error);
+            assert_eq!(
+                matches!(failure, QueryError::StoreUnavailable { .. }),
+                outage,
+                "{error:?}"
+            );
+        }
+    }
+    /// A listing is an outage only when its call got no response: a
+    /// connection, request, timeout or interruption failure (RFC 0065 §6.7,
+    /// #1473). An answered error, whatever its status, a denial, a missing
+    /// object and a local failure are storage errors.
+    #[test]
+    fn only_a_call_that_got_no_response_is_an_outage() {
+        use object_store::client::{HttpError, HttpErrorKind};
+        use ourios_parquet::StoreError;
+
+        let failed = |source: Box<dyn std::error::Error + Send + Sync>| {
+            StoreError::Backend(object_store::Error::Generic {
+                store: "s3",
+                source,
+            })
+        };
+        let http = |kind| failed(Box::new(HttpError::new(kind, std::io::Error::other("io"))));
+        let cases = [
+            (http(HttpErrorKind::Connect), true),
+            (http(HttpErrorKind::Request), true),
+            (http(HttpErrorKind::Timeout), true),
+            (http(HttpErrorKind::Interrupted), true),
+            (http(HttpErrorKind::Decode), false),
+            (
+                failed("Server returned non-2xx status code: 400".into()),
+                false,
+            ),
+            (
+                StoreError::Backend(object_store::Error::PermissionDenied {
+                    path: String::new(),
+                    source: "403".into(),
+                }),
+                false,
+            ),
             (StoreError::Config("no bucket".to_owned()), false),
             (StoreError::Runtime(std::io::Error::other("bridge")), false),
         ];

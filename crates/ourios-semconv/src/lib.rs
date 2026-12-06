@@ -1158,6 +1158,9 @@ pub const OURIOS_MINER_PARSE_FAILURE_REASON: &str = "ourios.miner.parse_failure.
 /// `ourios.miner.template_change` attribute key.
 pub const OURIOS_MINER_TEMPLATE_CHANGE: &str = "ourios.miner.template_change";
 
+/// `ourios.query.completeness` attribute key.
+pub const OURIOS_QUERY_COMPLETENESS: &str = "ourios.query.completeness";
+
 /// `ourios.query.kind` attribute key.
 pub const OURIOS_QUERY_KIND: &str = "ourios.query.kind";
 

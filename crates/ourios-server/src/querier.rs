@@ -196,6 +196,9 @@ const QUERY_KIND_REJECTED: &str = "rejected";
 /// `ourios.query.row_group.state` attribute values.
 const ROW_GROUP_SCANNED: &str = "scanned";
 const ROW_GROUP_PRUNED: &str = "pruned";
+/// `ourios.query.completeness` attribute values (RFC 0065 §6.9).
+const ANSWER_COMPLETE: &str = "complete";
+const ANSWER_PARTIAL: &str = "partial";
 /// The upstream OpenTelemetry `error.type` attribute key — a failed query is
 /// recorded on the duration metric with this set, not as a bespoke error metric
 /// (the "recording errors on metrics" convention).
@@ -221,7 +224,10 @@ pub(crate) struct QuerierMetrics {
 
 impl QuerierMetrics {
     fn new() -> Self {
-        let meter = ourios_core::telemetry::meter("ourios.query");
+        Self::from_meter(&ourios_core::telemetry::meter("ourios.query"))
+    }
+
+    pub(crate) fn from_meter(meter: &opentelemetry::metrics::Meter) -> Self {
         let duration = meter
             .f64_histogram(semconv::OURIOS_QUERY_DURATION)
             .with_description(semconv::OURIOS_QUERY_DURATION_DESCRIPTION)
@@ -300,13 +306,14 @@ impl QuerierMetrics {
     /// opened, and `bytes_read`, every byte it fetched from storage.
     fn record_ok(
         &self,
-        kind: &'static str,
+        (kind, complete): (&'static str, bool),
         elapsed: Duration,
         stats: &QueryStats,
         bytes_read: u64,
     ) {
+        self.duration
+            .record(elapsed.as_secs_f64(), &Self::answered(kind, complete));
         let kind = [KeyValue::new(semconv::OURIOS_QUERY_KIND, kind)];
-        self.duration.record(elapsed.as_secs_f64(), &kind);
         self.files.record(stats.files_opened, &kind);
         self.read_size.record(bytes_read, &kind);
         self.row_groups.add(
@@ -324,7 +331,8 @@ impl QuerierMetrics {
     /// concurrent queries counts once across them.
     pub(crate) fn record_logs(&self, tenant: &TenantId, elapsed: Duration, result: &QueryResult) {
         let bytes = result.total_bytes_read();
-        self.record_ok(QUERY_KIND_LOGS, elapsed, &result.stats, bytes);
+        let answer = (QUERY_KIND_LOGS, result.is_complete());
+        self.record_ok(answer, elapsed, &result.stats, bytes);
         for (column, cells) in result.stats.undecodable_cells.by_column() {
             if cells > 0 {
                 self.undecodable.add(
@@ -341,17 +349,30 @@ impl QuerierMetrics {
     /// Record a successful drift query.
     pub(crate) fn record_drift(&self, elapsed: Duration, result: &DriftResult) {
         let bytes = result.bytes_fetched;
-        self.record_ok(QUERY_KIND_DRIFT, elapsed, &result.stats, bytes);
+        self.record_ok((QUERY_KIND_DRIFT, true), elapsed, &result.stats, bytes);
     }
 
     /// Record a failed query: its duration, tagged with `error.type`.
     /// Record a stats-less operation's duration (the RFC 0027 registry
     /// fold has no scan, so no row-group split to add).
     pub(crate) fn record_duration(&self, kind: &'static str, elapsed: Duration) {
-        self.duration.record(
-            elapsed.as_secs_f64(),
-            &[KeyValue::new(semconv::OURIOS_QUERY_KIND, kind)],
-        );
+        self.duration
+            .record(elapsed.as_secs_f64(), &Self::answered(kind, true));
+    }
+
+    /// The duration attributes of an answered query of `kind`: whether it
+    /// read everything it should have, or named what it could not (RFC
+    /// 0065 §6.9, B17).
+    fn answered(kind: &'static str, complete: bool) -> [KeyValue; 2] {
+        let completeness = if complete {
+            ANSWER_COMPLETE
+        } else {
+            ANSWER_PARTIAL
+        };
+        [
+            KeyValue::new(semconv::OURIOS_QUERY_KIND, kind),
+            KeyValue::new(semconv::OURIOS_QUERY_COMPLETENESS, completeness),
+        ]
     }
 
     pub(crate) fn record_err(

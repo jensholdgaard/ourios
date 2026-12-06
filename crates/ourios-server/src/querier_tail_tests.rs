@@ -302,7 +302,9 @@ fn unread_parquet_is_named_in_the_response() {
 #[test]
 fn an_answer_records_its_completeness_on_the_query_duration() {
     use opentelemetry::metrics::MeterProvider as _;
-    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+    use opentelemetry_sdk::metrics::data::{
+        AggregatedMetrics, MetricData, ResourceMetrics, ScopeMetrics,
+    };
     use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
     use ourios_semconv as semconv;
 
@@ -325,8 +327,8 @@ fn an_answer_records_its_completeness_on_the_query_duration() {
     let finished = exporter.get_finished_metrics().expect("metrics");
     let mut recorded: Vec<(Option<String>, Option<String>, u64)> = finished
         .iter()
-        .flat_map(|rm| rm.scope_metrics())
-        .flat_map(|sm| sm.metrics())
+        .flat_map(ResourceMetrics::scope_metrics)
+        .flat_map(ScopeMetrics::metrics)
         .filter(|m| m.name() == semconv::OURIOS_QUERY_DURATION)
         .flat_map(|m| match m.data() {
             AggregatedMetrics::F64(MetricData::Histogram(h)) => h

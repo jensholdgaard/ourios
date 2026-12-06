@@ -621,7 +621,7 @@ fn read_store_manifests(
 /// or held no such object, or the failure was local (the bridge runtime,
 /// the configuration), which no outage explains (RFC 0065 §6.7). An
 /// outage shows first at the listing, which precedes every manifest read.
-fn store_failure(detail: String, e: &ourios_parquet::StoreError) -> QueryError {
+pub(crate) fn store_failure(detail: String, e: &ourios_parquet::StoreError) -> QueryError {
     use datafusion::object_store::Error;
     use ourios_parquet::StoreError;
     match e {

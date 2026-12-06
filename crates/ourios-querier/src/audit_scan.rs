@@ -697,9 +697,7 @@ fn remote_listing(store: &Store, tenant: &TenantId) -> Result<Vec<ListedObject>,
     let prefix = format!("audit/tenant_id={enc}");
     store
         .list_objects_blocking(Some(&prefix))
-        .map_err(|e| QueryError::Storage {
-            detail: format!("list audit prefix {prefix}: {e}"),
-        })
+        .map_err(|e| crate::file_set::store_failure(format!("list audit prefix {prefix}: {e}"), &e))
 }
 
 /// The live audit `*.parquet` objects of a listing, as `(key, size)`.

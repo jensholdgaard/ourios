@@ -636,6 +636,12 @@ pub(crate) fn store_failure(detail: String, e: &ourios_parquet::StoreError) -> Q
 /// it failed connecting, sending, in time or midway. Only such a call
 /// shows the store unreachable (RFC 0065 §6.7); an answered error, a 5xx
 /// after retries included, is a failure the store reported (#1473).
+///
+/// `object_store` reports an error status whose body then fails to read
+/// as that read's timeout or interruption, without the status, so such a
+/// response also counts as an outage. Timeouts are how an unresponsive
+/// store shows, so they stay outages; the answer is then partial and
+/// names the Parquet (B17), never silently short.
 pub(crate) fn got_no_response(error: &(dyn std::error::Error + 'static)) -> bool {
     use datafusion::object_store::client::{HttpError, HttpErrorKind};
     let mut cause = Some(error);

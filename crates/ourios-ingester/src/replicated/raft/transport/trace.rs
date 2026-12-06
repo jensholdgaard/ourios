@@ -20,7 +20,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use opentelemetry::global::BoxedSpan;
 use opentelemetry::metrics::Histogram;
@@ -197,10 +197,14 @@ pub(super) struct Call<'a> {
     method: &'static str,
     peer: Option<Peer<'a>>,
     started: SystemTime,
+    /// The monotonic start its duration is measured from; `started` only
+    /// stamps the span.
+    clock: Instant,
     span: Option<tracing::Span>,
     tracing: Tracing,
     /// Where a measured call records its duration when it ends.
     duration: Option<CallDuration>,
+    ended: bool,
     /// The trace it continues: the current one on the client side, the
     /// caller's on the server side.
     parent: Context,
@@ -263,9 +267,11 @@ impl<'a> Call<'a> {
             method: rpc_method(path),
             peer,
             started: SystemTime::now(),
+            clock: Instant::now(),
             span: None,
             tracing,
             duration: None,
+            ended: false,
             parent,
         }
     }
@@ -308,7 +314,12 @@ impl<'a> Call<'a> {
 
     /// End the call; an untraced one that `carried` entries is recorded
     /// whatever its code.
-    fn end(self, code: Code, carried: bool) {
+    fn end(mut self, code: Code, carried: bool) {
+        self.close(code, carried);
+    }
+
+    fn close(&mut self, code: Code, carried: bool) {
+        self.ended = true;
         let name = code_name(code);
         let failed = self.side.fails(code);
         match &self.span {
@@ -322,8 +333,8 @@ impl<'a> Call<'a> {
             None => {}
         }
         if let Some(CallDuration(histogram)) = &self.duration {
-            let took = self.started.elapsed().unwrap_or_default();
-            histogram.record(took.as_secs_f64(), &self.attributes(name, failed));
+            let took = self.clock.elapsed().as_secs_f64();
+            histogram.record(took, &self.attributes(name, failed));
         }
     }
 
@@ -356,6 +367,16 @@ impl<'a> Call<'a> {
             }
         }
         attributes
+    }
+}
+
+/// A measured call dropped before it ended was cancelled by its holder,
+/// as when a query's client goes away: it is recorded as `CANCELLED`.
+impl Drop for Call<'_> {
+    fn drop(&mut self) {
+        if !self.ended && self.duration.is_some() {
+            self.close(Code::Cancelled, false);
+        }
     }
 }
 

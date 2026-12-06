@@ -140,7 +140,10 @@ fn the_gate_admits_only_a_listed_identity() {
 
 /// A node serving `fake` on loopback to `clients`, and peers that name it
 /// `n1`.
-fn node(fake: Fake, clients: Clients) -> (Peers, crate::replicated::raft::cluster::Serving) {
+fn node(
+    fake: impl TailTarget + 'static,
+    clients: Clients,
+) -> (Peers, crate::replicated::raft::cluster::Serving) {
     let server = ReplicationServer::<GroupSm>::default();
     server.serve_tails(Arc::new(fake), clients);
     let (incoming, addr) = bind();
@@ -382,4 +385,39 @@ async fn each_tail_call_is_measured_on_the_rpc_client_duration() {
         .map(|(_, count)| count)
         .sum::<u64>();
     assert_eq!(answered, 1, "{counts:?}");
+}
+
+/// A tail replica that never answers.
+struct Silent;
+
+impl TailTarget for Silent {
+    fn tail(&self, _: TailQuery) -> Tailing {
+        Box::pin(std::future::pending())
+    }
+
+    fn scan(&self, _: ScanQuery) -> Scanning {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// A tail call dropped while it waits, as when the query's client goes
+/// away, is still measured, as `CANCELLED`.
+#[tokio::test]
+async fn a_dropped_tail_call_is_measured_as_cancelled() {
+    use crate::replicated::raft::telemetry::tests::Reader;
+
+    let reader = Reader::new();
+    let (peers, _serving) = node(Silent, Clients::anyone());
+    let peers = peers.timed_by(&reader.meter());
+    let waiting = peers.tail("n1", query(), PATIENCE);
+    let dropped = tokio::time::timeout(Duration::from_millis(200), waiting).await;
+    assert!(dropped.is_err(), "the replica never answers");
+
+    let counts = reader.counts("rpc.client.call.duration");
+    let cancelled = counts
+        .iter()
+        .filter(|(values, _)| values.first().map(String::as_str) == Some("CANCELLED"))
+        .map(|(_, count)| count)
+        .sum::<u64>();
+    assert_eq!(cancelled, 1, "{counts:?}");
 }

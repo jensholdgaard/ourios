@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use openraft::async_runtime::WatchReceiver as _;
+use openraft::raft::TransferLeaderRequest;
 use ourios_wal::Control;
 
 use super::super::super::id_blocks::Reported;
@@ -234,6 +235,9 @@ async fn a_queued_proposal_is_refused_once_its_leader_is_replaced() {
 /// group to a follower that holds its whole log: a lagging target drops
 /// the transfer, and a retry to it keeps the first attempt's deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "superseded: the transport has no TransferLeader RPC, so the transfer never reaches \
+            a peer and the leader is replaced only when a follower's election timer beats the \
+            transfer's expiry (#1471); see a_queued_proposal_is_refused_once_the_leader_hands_over"]
 async fn a_queued_proposal_is_refused_once_a_caught_up_follower_takes_over() {
     let (cluster, leader, cut, targets) = proposing_with_targets().await;
     let follower = (0..3).find(|&i| i != leader).expect("a follower");
@@ -256,6 +260,70 @@ async fn a_queued_proposal_is_refused_once_a_caught_up_follower_takes_over() {
         raft.trigger().transfer_leader(to).await.expect("transfer");
         wait.metrics(
             |m| m.current_leader != Some(cluster.id(leader)),
+            "another node leads",
+        )
+        .await
+        .expect("replaced");
+    };
+    let report_only = Report {
+        checkpoint: None,
+        ..report(cluster.id(3), cut)
+    };
+
+    let outcome = queued(&cluster, (leader, &targets[leader]), &report_only, replace).await;
+
+    assert!(matches!(outcome, Outcome::NotLeader { .. }), "{outcome:?}");
+    cluster.shutdown().await;
+}
+
+/// A proposal queued on a leader that loses the group while it waits is
+/// refused as `not_leader` once it holds the lock. No production path
+/// transfers leadership, so the transport has no `TransferLeader` RPC: the
+/// leader starts a transfer to a follower that holds its whole log, and
+/// its request is handed to every voter in process, as that RPC would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_proposal_is_refused_once_the_leader_hands_over() {
+    let (cluster, leader, cut, targets) = proposing_with_targets().await;
+    let follower = (0..3).find(|&i| i != leader).expect("a follower");
+    let replace = async {
+        let raft = cluster.node(leader).raft(GROUP);
+        let to = cluster.id(follower);
+        let wait = raft.wait(Some(Duration::from_secs(20)));
+        let held = wait
+            .metrics(
+                |m| {
+                    let matched = m
+                        .replication
+                        .as_ref()
+                        .and_then(|r| r.get(&to).copied().flatten());
+                    matched.map(|id| id.index) == m.last_log_index
+                },
+                "the follower holds the leader's log",
+            )
+            .await
+            .expect("caught up");
+        let last = held
+            .replication
+            .as_ref()
+            .and_then(|r| r.get(&to).copied().flatten());
+        raft.trigger().transfer_leader(to).await.expect("transfer");
+        let request = TransferLeaderRequest::new(held.vote, to, last);
+        // Only the successor can refuse, while its flushed log still lags
+        // what it accepted: it is asked again until it takes the request.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        for voter in 0..3 {
+            let raft = cluster.node(voter).raft(GROUP);
+            while let Err(lagging) = raft
+                .handle_transfer_leader(request.clone())
+                .await
+                .expect("not fatal")
+            {
+                assert!(tokio::time::Instant::now() < deadline, "{lagging}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        wait.metrics(
+            |m| m.current_leader.is_some_and(|id| id != cluster.id(leader)),
             "another node leads",
         )
         .await

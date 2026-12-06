@@ -295,3 +295,68 @@ fn unread_parquet_is_named_in_the_response() {
     );
     assert!(body.get("tail_unavailable").is_none(), "{body}");
 }
+
+/// RFC 0065 §6.9: an answered query is recorded on `ourios.query.duration`
+/// as `complete` or, naming something it could not read, `partial`; a
+/// failed one carries `error.type` and no completeness.
+#[test]
+fn an_answer_records_its_completeness_on_the_query_duration() {
+    use opentelemetry::metrics::MeterProvider as _;
+    use opentelemetry_sdk::metrics::data::{
+        AggregatedMetrics, MetricData, ResourceMetrics, ScopeMetrics,
+    };
+    use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
+    use ourios_semconv as semconv;
+
+    let exporter = InMemoryMetricExporter::default();
+    let provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(exporter.clone())
+        .build();
+    let meter = provider.meter_with_scope(ourios_core::telemetry::scope("ourios.query"));
+    let metrics = crate::querier::QuerierMetrics::from_meter(&meter);
+    let tenant = ourios_core::tenant::TenantId::new("acme");
+    let complete = ourios_querier::QueryResult::default();
+    let mut partial = ourios_querier::QueryResult::default();
+    partial.tail_unavailable = vec![3];
+    let took = std::time::Duration::from_millis(5);
+    metrics.record_logs(&tenant, took, &complete);
+    metrics.record_logs(&tenant, took, &partial);
+    metrics.record_err(crate::querier::QUERY_KIND_LOGS, took, "storage");
+
+    provider.force_flush().expect("flush");
+    let finished = exporter.get_finished_metrics().expect("metrics");
+    let mut recorded: Vec<(Option<String>, Option<String>, u64)> = finished
+        .iter()
+        .flat_map(ResourceMetrics::scope_metrics)
+        .flat_map(ScopeMetrics::metrics)
+        .filter(|m| m.name() == semconv::OURIOS_QUERY_DURATION)
+        .flat_map(|m| match m.data() {
+            AggregatedMetrics::F64(MetricData::Histogram(h)) => h
+                .data_points()
+                .map(|dp| {
+                    let attr = |key: &str| {
+                        dp.attributes()
+                            .find(|kv| kv.key.as_str() == key)
+                            .map(|kv| kv.value.as_str().into_owned())
+                    };
+                    (
+                        attr(semconv::OURIOS_QUERY_COMPLETENESS),
+                        attr("error.type"),
+                        dp.count(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            other => panic!("query.duration is an f64 histogram: {other:?}"),
+        })
+        .collect();
+    recorded.sort();
+
+    assert_eq!(
+        recorded,
+        [
+            (None, Some("storage".to_owned()), 1),
+            (Some("complete".to_owned()), None, 1),
+            (Some("partial".to_owned()), None, 1),
+        ]
+    );
+}

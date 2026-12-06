@@ -20,14 +20,39 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use opentelemetry::global::BoxedSpan;
+use opentelemetry::metrics::Histogram;
 use opentelemetry::trace::{Span as _, SpanBuilder, SpanKind, Status, Tracer as _};
 use opentelemetry::{Context, KeyValue};
 use tonic::Code;
 
 use super::wire;
+
+/// `rpc.client.call.duration`, the stable RPC client metric: the calls
+/// measured on it, by method, status and peer (RFC 0065 §6.9).
+#[derive(Clone)]
+pub(super) struct CallDuration(Histogram<f64>);
+
+impl Default for CallDuration {
+    fn default() -> Self {
+        Self::on(&ourios_core::telemetry::meter("ourios.replication"))
+    }
+}
+
+impl CallDuration {
+    pub(super) fn on(meter: &opentelemetry::metrics::Meter) -> Self {
+        Self(
+            meter
+                .f64_histogram("rpc.client.call.duration")
+                .with_unit("s")
+                .with_description("Measures the duration of an outgoing gRPC call.")
+                .with_boundaries(ourios_core::histogram_buckets::GRPC_DURATION_S.to_vec())
+                .build(),
+        )
+    }
+}
 
 /// Where a failed untraced call's span is recorded: the process-global
 /// tracer provider, or a tracer of its own (tests).
@@ -172,8 +197,14 @@ pub(super) struct Call<'a> {
     method: &'static str,
     peer: Option<Peer<'a>>,
     started: SystemTime,
+    /// The monotonic start its duration is measured from; `started` only
+    /// stamps the span.
+    clock: Instant,
     span: Option<tracing::Span>,
     tracing: Tracing,
+    /// Where a measured call records its duration when it ends.
+    duration: Option<CallDuration>,
+    ended: bool,
     /// The trace it continues: the current one on the client side, the
     /// caller's on the server side.
     parent: Context,
@@ -198,10 +229,21 @@ impl<'a> Call<'a> {
 
     /// A call to `peer` that could not be sent: recorded as a failed
     /// client span, as one whose connection fails is.
-    pub(super) fn unreached(tracing: Tracing, path: &'static str, peer: Option<Peer<'a>>) {
+    pub(super) fn unreached(
+        (tracing, duration): (Tracing, &CallDuration),
+        path: &'static str,
+        peer: Option<Peer<'a>>,
+    ) {
         Self::open(tracing, (Side::Client, Context::current()), path, peer)
             .traced(true)
+            .measured(duration)
             .finish(Code::Unavailable);
+    }
+
+    /// The call, its duration recorded on `duration` when it ends.
+    pub(super) fn measured(mut self, duration: &CallDuration) -> Self {
+        self.duration = Some(duration.clone());
+        self
     }
 
     /// A call from a peer whose trace context is `parent`.
@@ -225,8 +267,11 @@ impl<'a> Call<'a> {
             method: rpc_method(path),
             peer,
             started: SystemTime::now(),
+            clock: Instant::now(),
             span: None,
             tracing,
+            duration: None,
+            ended: false,
             parent,
         }
     }
@@ -269,7 +314,12 @@ impl<'a> Call<'a> {
 
     /// End the call; an untraced one that `carried` entries is recorded
     /// whatever its code.
-    fn end(self, code: Code, carried: bool) {
+    fn end(mut self, code: Code, carried: bool) {
+        self.close(code, carried);
+    }
+
+    fn close(&mut self, code: Code, carried: bool) {
+        self.ended = true;
         let name = code_name(code);
         let failed = self.side.fails(code);
         match &self.span {
@@ -282,9 +332,26 @@ impl<'a> Call<'a> {
             None if failed || carried => self.built_span(name, failed),
             None => {}
         }
+        if let Some(CallDuration(histogram)) = &self.duration {
+            let took = self.clock.elapsed().as_secs_f64();
+            histogram.record(took, &self.attributes(name, failed));
+        }
     }
 
     fn built_span(&self, name: &'static str, failed: bool) {
+        let builder = SpanBuilder::from_name(self.method)
+            .with_kind(self.side.kind())
+            .with_start_time(self.started)
+            .with_attributes(self.attributes(name, failed));
+        let mut span = self.tracing.start(builder, &self.parent);
+        if failed {
+            span.set_status(Status::error(""));
+        }
+        span.end();
+    }
+
+    /// The RPC attributes of a call that ended on the status `name`.
+    fn attributes(&self, name: &'static str, failed: bool) -> Vec<KeyValue> {
         let mut attributes = vec![
             KeyValue::new("rpc.system.name", "grpc"),
             KeyValue::new("rpc.method", self.method),
@@ -299,15 +366,17 @@ impl<'a> Call<'a> {
                 attributes.push(KeyValue::new("server.port", i64::from(port)));
             }
         }
-        let builder = SpanBuilder::from_name(self.method)
-            .with_kind(self.side.kind())
-            .with_start_time(self.started)
-            .with_attributes(attributes);
-        let mut span = self.tracing.start(builder, &self.parent);
-        if failed {
-            span.set_status(Status::error(""));
+        attributes
+    }
+}
+
+/// A measured call dropped before it ended was cancelled by its holder,
+/// as when a query's client goes away: it is recorded as `CANCELLED`.
+impl Drop for Call<'_> {
+    fn drop(&mut self) {
+        if !self.ended && self.duration.is_some() {
+            self.close(Code::Cancelled, false);
         }
-        span.end();
     }
 }
 

@@ -352,15 +352,27 @@ async fn an_outage_during_the_scan_keeps_the_tail_rows() {
 }
 
 /// During an outage `body ==` resolves against the tail's definitions
-/// alone: a template only the tail holds matches the rows it renders, and
-/// a line no row renders matches none (RFC 0065 §6.7).
+/// alone, whether the store is first found down relisting the published
+/// files or listing the template map: a template only the tail holds
+/// matches the rows it renders, and a line no row renders matches none
+/// (RFC 0065 §6.7).
 #[tokio::test]
 async fn during_an_outage_body_equality_resolves_against_the_tails_templates() {
-    for (line, expected) in [
+    let quiet: &[&str] = &["data/tenant_id=a/"];
+    let publishing: &[&str] = &["data/tenant_id=a/", PUBLISHED];
+    let cases = [
         ("user 11 logged in from 10.0.0.1", 1),
         ("user 99 logged in from 10.0.0.1", 0),
-    ] {
-        let tail = Arc::new(Tail::default());
+    ];
+    // A quiet tail lists nothing again, so the store is first found down
+    // by the template map's listing, after the tail read.
+    for ((line, expected), (tail, named)) in cases.into_iter().flat_map(|case| {
+        [
+            (case, (Tail::default(), publishing)),
+            (case, (Tail::quiet(), quiet)),
+        ]
+    }) {
+        let tail = Arc::new(tail);
         let (_bucket, querier, switch) =
             outage(Tailing::Read(Arc::clone(&tail) as Arc<dyn TailSource>));
         tail.arm(switch);
@@ -378,7 +390,7 @@ async fn during_an_outage_body_equality_resolves_against_the_tails_templates() {
             expected,
             "{line}"
         );
-        assert_eq!(result.parquet_unavailable, ["data/tenant_id=a/", PUBLISHED]);
+        assert_eq!(result.parquet_unavailable, named, "{line}");
     }
 }
 

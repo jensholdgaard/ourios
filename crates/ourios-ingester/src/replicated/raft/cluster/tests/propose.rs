@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use openraft::async_runtime::WatchReceiver as _;
-use openraft::raft::TransferLeaderRequest;
+use openraft::raft::{TransferLeaderError, TransferLeaderRequest};
 use ourios_wal::Control;
 
 use super::super::super::id_blocks::Reported;
@@ -308,18 +308,25 @@ async fn a_queued_proposal_is_refused_once_the_leader_hands_over() {
             .and_then(|r| r.get(&to).copied().flatten());
         raft.trigger().transfer_leader(to).await.expect("transfer");
         let request = TransferLeaderRequest::new(held.vote, to, last);
-        // Only the successor can refuse, while its flushed log still lags
-        // what it accepted: it is asked again until it takes the request.
+        // Only the successor can refuse. While its flushed log lags what it
+        // accepted, it is asked again; once its vote has moved past the
+        // request's, an election already replaced the leader and the wait
+        // below confirms it.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         for voter in 0..3 {
             let raft = cluster.node(voter).raft(GROUP);
-            while let Err(lagging) = raft
+            while let Err(refused) = raft
                 .handle_transfer_leader(request.clone())
                 .await
                 .expect("not fatal")
             {
-                assert!(tokio::time::Instant::now() < deadline, "{lagging}");
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                match refused {
+                    TransferLeaderError::LogNotFlushed { .. } => {
+                        assert!(tokio::time::Instant::now() < deadline, "{refused}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    TransferLeaderError::VoteChanged { .. } => break,
+                }
             }
         }
         wait.metrics(

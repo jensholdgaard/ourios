@@ -77,7 +77,7 @@ ourios-telemetry = { path = "../ourios-telemetry", features = ["testing"] }
 opentelemetry_sdk = { version = "=0.32.1", default-features = false, features = ["trace", "metrics"] }
 # The resolver tests stand up a fake OpenFGA endpoint and speak its
 # JSON wire shape.
-serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 # The serve-loop tests terminate TLS with a cert minted at test runtime,
 # speak raw HTTP/1 over the socket, and open an h2c connection.
 rcgen = { version = "=0.14.10", default-features = false, features = ["pem", "crypto", "ring"] }

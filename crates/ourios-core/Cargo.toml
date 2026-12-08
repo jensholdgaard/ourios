@@ -70,6 +70,10 @@ ourios-semconv = { path = "../ourios-semconv" }
 serde = { version = "1", default-features = false }
 
 [dev-dependencies]
+# The RUSTSEC-2026-0650 regression test (otlp.rs) only reaches the advisory's
+# path when serde_json has `raw_value`; declared here so it does not rest on
+# another dev-dependency enabling it.
+serde_json = { version = "1", default-features = false, features = ["std", "raw_value"] }
 # `init_in_memory` collects the alias counters' exported metric stream
 # through an in-memory reader (no OTLP endpoint) in the §6.8 telemetry
 # unit test — same pattern as the compaction-metrics test.

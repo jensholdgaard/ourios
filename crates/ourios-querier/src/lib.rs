@@ -136,38 +136,17 @@ pub(crate) use stats::*;
 /// Map a `DataFusion` error to the Ourios-owned [`QueryError`] so
 /// no `datafusion`/`arrow` type crosses the public boundary (§4.6):
 /// [`QueryError::StoreUnavailable`] when an object-store call it carries
-/// got no answer (RFC 0065 §6.7), [`QueryError::Storage`] otherwise.
+/// got no response (RFC 0065 §6.7), [`QueryError::Storage`] otherwise.
 // Takes the error by value so it drops in cleanly as
 // `.map_err(storage_err)`, which hands an owned error.
 #[allow(clippy::needless_pass_by_value)]
 fn storage_err(e: DataFusionError) -> QueryError {
     let detail = e.to_string();
-    if unanswered(&e) {
+    if file_set::got_no_response(&e) {
         QueryError::StoreUnavailable { detail }
     } else {
         QueryError::Storage { detail }
     }
-}
-
-/// Whether the first object-store error in `e`'s source chain is one the
-/// backend gave no answer to: anything but a refusal or a missing object,
-/// as a listing's failure is classified. A decode or local error carries
-/// none, so it is never an outage.
-fn unanswered(e: &DataFusionError) -> bool {
-    use datafusion::object_store::Error;
-    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(e);
-    while let Some(error) = cause {
-        if let Some(store) = error.downcast_ref::<Error>() {
-            return !matches!(
-                store,
-                Error::PermissionDenied { .. }
-                    | Error::Unauthenticated { .. }
-                    | Error::NotFound { .. }
-            );
-        }
-        cause = error.source();
-    }
-    false
 }
 
 /// A `time_unix_nano` literal: the RFC 0005 column is

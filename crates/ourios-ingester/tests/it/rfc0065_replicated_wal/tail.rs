@@ -155,3 +155,21 @@ fn rfc0065_28_no_erased_row_returns_during_a_store_outage() {
          `parquet_unavailable` and no tail replica serves the erased rows"
     );
 }
+
+/// Scenario RFC0065.36 — a published row is served from the store only
+/// (B14, B16). Given a group whose flusher has published a file holding
+/// some of a tenant's rows above the checkpoint, when the file's
+/// published entry applies on a tail replica and the tenant is queried
+/// before a checkpoint passes it, then the replica serves none of the
+/// file's rows and names the file's key, the query returns each row once
+/// from the file, and the key is named no more once a checkpoint passes
+/// the entry's highest `seq`; a published entry from a non-flusher, at or
+/// below the last checkpoint, or with runs out of order is refused.
+#[test]
+#[ignore = "RFC0065.36 stub — implemented with published entries"]
+fn rfc0065_36_a_published_row_is_served_from_the_store_only() {
+    todo!(
+        "RFC0065.36 — a published entry stops the tail serving the file's rows and \
+         names its key until a checkpoint passes it; bad proposals are refused"
+    );
+}

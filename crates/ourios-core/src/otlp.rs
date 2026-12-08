@@ -1462,4 +1462,31 @@ mod tests {
             "an empty string is a SET value and must survive the null-field strip"
         );
     }
+
+    /// RUSTSEC-2026-0650: an OTLP/JSON body that nests through
+    /// `serde_json`'s private `RawValue` key must not overflow the stack
+    /// when the lenient retry parses it into a `Value`; it is refused as
+    /// malformed. The payload is the advisory's.
+    #[test]
+    fn a_raw_value_nesting_bomb_is_refused_without_overflowing() {
+        use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+
+        fn payload(layers: usize) -> String {
+            let mut nested = "1".to_string();
+            for _ in 0..layers {
+                let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                    .replace('\\', "\\u005c")
+                    .replace('"', "\\u0022");
+                nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+            }
+            nested
+        }
+
+        let bomb = payload(400);
+        let parsed = lenient_json::from_slice_flagged::<ExportLogsServiceRequest>(bomb.as_bytes());
+        let stored = canonical::decode_any_value(bomb.as_bytes());
+
+        assert!(parsed.is_err(), "a nesting bomb is not a request");
+        assert!(stored.is_err(), "nor a stored body");
+    }
 }

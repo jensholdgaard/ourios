@@ -72,6 +72,10 @@ ourios-semconv = { path = "../ourios-semconv" }
 serde = { version = "1", default-features = false }
 
 [dev-dependencies]
+# The RUSTSEC-2026-0650 regression test (otlp.rs) only reaches the advisory's
+# path when serde_json has `raw_value`; declared here so it does not rest on
+# another dev-dependency enabling it.
+serde_json = { version = "1", default-features = false, features = ["std", "raw_value"] }
 # RFC0069.2 probes the receiver's protobuf decode for the deepest body it
 # admits. Already in the tree via the ingester and server.
 prost = { version = "=0.14.6", default-features = false, features = ["std"] }

@@ -2,6 +2,32 @@
 
 All notable changes to this project will be documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · SemVer.
+## [0.17.1] - 2026-12-08
+
+### Security
+
+- **RUSTSEC-2026-0650 (denial of service): upgrade if you accept OTLP/JSON.**
+  With `serde_json` before 1.0.157, a crafted OTLP/JSON export, nesting
+  through `serde_json`'s private `RawValue` key, overflows the stack in the
+  receiver's lenient decode and aborts the process. Any client that passes
+  authentication, or any client with auth disabled, can crash an ingester
+  this way. 0.17.1 ships `serde_json` 1.0.157, and a regression test sends
+  the advisory's payload through the receiver's decoder and the stored-body
+  decoder. The same bump fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0659.
+- `url` 2.5.9 (RUSTSEC-2026-0592) and `pin-project-lite` 0.2.19 (0.2.17 was
+  yanked as unsound), both lockfile-only.
+- Not affected, so left on the 0.17 line (fixed on `main` by larger
+  upgrades):
+  - `rmcp` RUSTSEC-2026-0462: HTTP clients only; Ourios is an MCP server.
+  - `curve25519-dalek` RUSTSEC-2026-0620: the AVX-512 backend needs a
+    nightly opt-in.
+  - `arrow` RUSTSEC-2026-0595: Ourios never writes encrypted Parquet.
+  - `xattr` RUSTSEC-2026-0486: test-only.
+
+### Fixed
+
+- Update serde_json to 1.0.157 for RUSTSEC-2026-0650 (2bc54ec)
+
 ## [0.17.0] - 2026-11-07
 
 ### Breaking (summary)

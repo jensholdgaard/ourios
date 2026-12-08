@@ -516,7 +516,7 @@ mod tests {
         use rsa::traits::PublicKeyParts;
         static KEY: std::sync::OnceLock<(String, Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
         let (pem, n, e) = KEY.get_or_init(|| {
-            let key = rsa::RsaPrivateKey::new(&mut getrandom::SysRng, 2048).expect("rsa keygen");
+            let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).expect("rsa keygen");
             let pem = rsa::pkcs8::EncodePrivateKey::to_pkcs8_pem(&key, rsa::pkcs8::LineEnding::LF)
                 .expect("pkcs8 pem")
                 .to_string();

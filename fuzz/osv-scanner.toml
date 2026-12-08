@@ -14,18 +14,6 @@
 # Each entry is reviewed and accepted with a reason, and carries an `ignoreUntil`
 # so the finding re-surfaces for re-evaluation rather than being masked forever.
 
-# reason: `rsa` Marvin timing side-channel (RUSTSEC-2023-0071, no patch
-# released) leaks private-key material through private-key-operation timing.
-# Ourios never performs RSA private-key operations in production: the RFC 0029
-# verifier only checks signatures against the issuer's public JWKS keys, and the
-# only signing is of throwaway per-test-process fixture keys in dev-dependencies.
-# Mirrors the reasoned `deny.toml` ignore. Re-evaluate if we ever sign
-# (issuer-side) rather than verify, or when the constant-time rewrite ships.
-[[IgnoredVulns]]
-id = "RUSTSEC-2023-0071"
-ignoreUntil = 2026-12-31
-reason = "rsa Marvin side-channel needs RSA private-key ops; Ourios only verifies with public JWKS keys and never signs in production; mirrors deny.toml"
-
 # reason: `crypto-bigint` 0.5.5 (RUSTSEC-2026-0387) constant-time operations can
 # branch on their operands; only 0.7.6 fixes it. It reaches us only through
 # jsonwebtoken's rust_crypto backend (p256 / p384 0.13 -> elliptic-curve 0.13),

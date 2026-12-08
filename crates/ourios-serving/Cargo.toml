@@ -68,7 +68,11 @@ axum = { version = "=0.8.9", default-features = false, features = ["tokio", "htt
 base64 = "=0.23.1"
 p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa", "pkcs8", "pem", "arithmetic"] }
 rand = "=0.8.8"
-rsa = { version = "=0.9.10", default-features = false, features = ["std", "pem"] }
+# 0.10 is the release jsonwebtoken already uses and the one without the
+# Marvin timing side channel (RUSTSEC-2023-0071).
+rsa = { version = "=0.10.0", default-features = false, features = ["std", "encoding"] }
+# The system RNG under rsa 0.10's `rand_core` 0.10 traits.
+getrandom = { version = "=0.4.3", features = ["sys_rng"] }
 # The AuthMetrics test collects the exported stream via the in-memory
 # provider guard.
 ourios-telemetry = { path = "../ourios-telemetry", features = ["testing"] }

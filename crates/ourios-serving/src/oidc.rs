@@ -516,11 +516,11 @@ mod tests {
         use rsa::traits::PublicKeyParts;
         static KEY: std::sync::OnceLock<(String, Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
         let (pem, n, e) = KEY.get_or_init(|| {
-            let key = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).expect("rsa keygen");
+            let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).expect("rsa keygen");
             let pem = rsa::pkcs8::EncodePrivateKey::to_pkcs8_pem(&key, rsa::pkcs8::LineEnding::LF)
                 .expect("pkcs8 pem")
                 .to_string();
-            (pem, key.n().to_bytes_be(), key.e().to_bytes_be())
+            (pem, key.n_bytes().into(), key.e_bytes().into())
         });
         let encoding = EncodingKey::from_rsa_pem(pem.as_bytes()).expect("rsa pem");
         let jwk = json!({

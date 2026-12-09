@@ -1266,9 +1266,12 @@ the mass-failover time and vote-log batching as tuning signals.
 >   a tenant's rows above the checkpoint
 > - **When** the file's published entry applies on a tail replica and the
 >   tenant is queried before a checkpoint passes it
-> - **Then** the replica serves none of the file's rows and names the
->   file's key in its `Tail` answer, and the query returns each of those
->   rows once, read from the file; once a checkpoint at or above the
+> - **Then** a read at or above the entry gets none of the rows the
+>   entry names and the file's key in its `Tail` answer, and the query
+>   returns each of those rows once, read from the file; a file named
+>   by several published entries leaves the tail as each applies, its
+>   key named from the first; a `TailScan` continuing a read point below
+>   the entry still gets the rows; and once a checkpoint at or above the
 >   entry's highest `seq` applies, the replica names the key no more
 > - **And** a published entry proposed by a replica that is not the
 >   flusher, or naming a position at or below the last checkpoint, or
@@ -1849,7 +1852,8 @@ Each group has one object, `<bucket>/wal/replicated/groups/<g>/state.json`:
     the runs the exact ingest positions of this group the file holds
     (§6.6): each run is `count` consecutive records, `count` at least
     1, of the entry at log index `seq` starting at `first index`, and
-    the runs are in ascending position order and do not overlap. The
+    the runs, at least one, are in ascending position order and do
+    not overlap. The
     positions are exact, never a covering range: a replica stops
     serving every row an applied published entry names (§6.7), so a
     position the file does not hold would be served by neither the tail
@@ -2506,11 +2510,17 @@ never count toward an ack (learners, under §4.3's shape).
   naming the file's key and the positions it holds (kind `0x05`,
   §6.5), through `Propose` once the file's write has succeeded; the
   leader accepts it only from the current flusher, as for checkpoint
-  entries. A tail replica that applies it stops serving those rows and
-  keeps only the key, with the highest `seq` the entry names, which it
-  returns to `Tail` callers (step 3) until a checkpoint whose cut is at
-  or above that `seq` applies; the querier then lists the file again,
-  so the rows are read from the store. So once a row is in the object
+  entries. A tail replica that applies it stops serving those rows to
+  every read whose read point is at or above the entry's own log
+  index, and names the key, with the highest `seq` the entry names, in
+  those reads' `Tail` answers (step 3) until a checkpoint whose cut is
+  at or above that `seq` applies; the querier then lists the file
+  again, so the rows are read from the store. A read whose read point
+  is below the entry, a `TailScan` continuing a `Tail` answered before
+  the entry applied among them, still gets the rows and no key: its
+  listing may predate the file, and the rows are kept until the
+  checkpoint anyway, so nothing a query was promised at its read point
+  is taken from it midway. So once a row is in the object
   store, the store is its only source (`AGENTS.md` §3.6), and an
   erasure (RFC 0047 §3.6, RFC 0009)
   that rewrites a published file is never undone by a cached copy.
@@ -2542,11 +2552,13 @@ never count toward an ack (learners, under §4.3's shape).
   file whose published entry is still paused when the rewrite removes
   it from that file would otherwise stay in the tail with nothing to
   serve it in the store. **Residual:** a matching row acknowledged
-  between a sweep's first entry and its second is erased even if it
-  reached no file before the rewrite, an over-erasure of that
-  conversation bounded by the sweep, as RFC 0047 §3.6's "rows durable
-  at the rewrite" becomes "rows acknowledged before the second
-  entry" on this backend. Each later sweep's entries move the cutoff
+  between a sweep's first entry and its second has one of two fates,
+  each the same in the tail and the store. If it reached no file before
+  the second entry applies, the flusher never writes it and the tail
+  never serves it: an over-erasure of that conversation bounded by the
+  sweep. If a file published after the rewrite holds it, the store
+  serves it from that file as new data, as RFC 0047 §3.6 treats rows
+  the rewrite did not see, and the tail does not. Each later sweep's entries move the cutoff
   as its rewrite reruns, so a retry needs no deduplication. **No entry
   after completion.** The leader appends an erasure entry only while
   the request's marker is in its rows phase with the entry's `request`

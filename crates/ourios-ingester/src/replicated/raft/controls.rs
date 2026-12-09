@@ -55,7 +55,7 @@ impl ControlHistory {
         let purged = std::mem::replace(&mut self.controls, Arc::new(kept));
         self.purged_kind = purged
             .values()
-            .map(|c| c.kind())
+            .map(Control::kind)
             .fold(self.purged_kind, u8::max);
     }
 
@@ -89,7 +89,7 @@ impl HeldControls {
         let highest_kind = self
             .controls
             .values()
-            .map(|c| c.kind())
+            .map(Control::kind)
             .fold(committed_kind, u8::max);
         let introduced = self
             .controls
@@ -97,13 +97,13 @@ impl HeldControls {
             .find(|(_, c)| c.kind() == highest_kind && highest_kind > committed_kind)
             .map(|(&index, _)| index);
         let after = first_after(snapshot);
-        let after_snapshot = || self.controls.range(after..).rev().map(|(_, c)| *c);
+        let after_snapshot = || self.controls.range(after..).rev().map(|(_, c)| c);
         let flusher = after_snapshot().find_map(|c| match c {
-            Control::FlusherAssignment(replica) => Some(NodeId::from(Uuid::from_bytes(replica))),
+            Control::FlusherAssignment(replica) => Some(NodeId::from(Uuid::from_bytes(*replica))),
             Control::Checkpoint { .. } | Control::IdBlock { .. } | Control::MinerConfig(_) => None,
         });
         let miner_config = after_snapshot().find_map(|c| match c {
-            Control::MinerConfig(body) => Some(body),
+            Control::MinerConfig(body) => Some(*body),
             Control::FlusherAssignment(_)
             | Control::Checkpoint { .. }
             | Control::IdBlock { .. } => None,
@@ -150,7 +150,7 @@ impl HeldControls {
         // An entry the snapshot covers reads as the snapshot's state.
         let through = || {
             let range = (from <= index).then(|| self.controls.range(from..=index));
-            range.into_iter().flatten().map(|(_, c)| *c)
+            range.into_iter().flatten().map(|(_, c)| c)
         };
         let snapshot_kind = snapshot.map_or(0, |s| s.state.highest_kind);
         AtEntry {

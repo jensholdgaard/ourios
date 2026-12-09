@@ -150,7 +150,7 @@ impl BatchTime {
 }
 
 /// What a log entry carries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryBody<'a> {
     /// The empty entry a new leader commits.
     Blank,
@@ -164,7 +164,7 @@ pub enum EntryBody<'a> {
 }
 
 /// A control entry's kind and body (RFC 0065 §6.5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Control {
     /// The group's flusher: its replica UUID, 16 bytes big-endian.
     FlusherAssignment([u8; REPLICA_LEN]),
@@ -301,7 +301,7 @@ impl Control {
 
     /// The entry's kind byte.
     #[must_use]
-    pub const fn kind(self) -> u8 {
+    pub const fn kind(&self) -> u8 {
         match self {
             Self::FlusherAssignment(_) => KIND_FLUSHER_ASSIGNMENT,
             Self::Checkpoint { .. } => KIND_CHECKPOINT,
@@ -310,7 +310,7 @@ impl Control {
         }
     }
 
-    const fn body_len(self) -> usize {
+    const fn body_len(&self) -> usize {
         match self {
             Self::FlusherAssignment(_) => REPLICA_LEN,
             Self::Checkpoint { .. } => CHECKPOINT_LEN,
@@ -322,7 +322,7 @@ impl Control {
     /// The entry's bytes after a control record's log id: its kind byte,
     /// then its body.
     #[must_use]
-    pub fn to_bytes(self) -> Vec<u8> {
+    pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(1 + self.body_len());
         self.write(&mut out);
         out
@@ -338,19 +338,24 @@ impl Control {
         Self::read(bytes)
     }
 
-    /// The entry, unless it is an id block outside the id domain.
-    fn checked(self) -> Result<Self, ReplicatedRecordError> {
-        match self {
+    /// Refuses an id block outside the id domain.
+    fn check(&self) -> Result<(), ReplicatedRecordError> {
+        match *self {
             Self::IdBlock { after, through } if after >= through || through > MAX_TEMPLATE_ID => {
                 Err(ReplicatedRecordError::InvalidIdBlock { after, through })
             }
-            _ => Ok(self),
+            _ => Ok(()),
         }
     }
 
-    fn write(self, out: &mut Vec<u8>) {
+    /// The entry, unless [`Self::check`] refuses it.
+    fn checked(self) -> Result<Self, ReplicatedRecordError> {
+        self.check().map(|()| self)
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
         out.push(self.kind());
-        match self {
+        match *self {
             Self::FlusherAssignment(replica) => out.extend_from_slice(&replica),
             Self::Checkpoint {
                 proposer,
@@ -412,7 +417,7 @@ impl Control {
 }
 
 /// One record of a replicated group's WAL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplicatedRecord<'a> {
     Entry {
         log_id: RaftLogId,
@@ -443,7 +448,7 @@ impl<'a> ReplicatedRecord<'a> {
     /// refuse.
     pub fn encode(&self) -> Result<Vec<u8>, ReplicatedRecordError> {
         let mut out = Vec::with_capacity(ENTRY_PREFIX_LEN + self.body_len());
-        match *self {
+        match self {
             Self::Entry { log_id, body } => {
                 let (tag, bytes) = match body {
                     EntryBody::Blank => (TAG_BLANK, &[][..]),
@@ -455,9 +460,9 @@ impl<'a> ReplicatedRecord<'a> {
                         out.extend_from_slice(batch);
                         return Ok(out);
                     }
-                    EntryBody::Membership(bytes) => (TAG_MEMBERSHIP, bytes),
+                    EntryBody::Membership(bytes) => (TAG_MEMBERSHIP, *bytes),
                     EntryBody::Control(control) => {
-                        let control = control.checked()?;
+                        control.check()?;
                         out.push(TAG_CONTROL);
                         log_id.write(&mut out);
                         control.write(&mut out);
@@ -469,9 +474,9 @@ impl<'a> ReplicatedRecord<'a> {
                 out.extend_from_slice(bytes);
             }
             Self::TruncateAfter(None) => out.push(TAG_TRUNCATE_ALL),
-            Self::TruncateAfter(Some(log_id)) => push_marker(&mut out, TAG_TRUNCATE_AFTER, log_id),
-            Self::Purge(log_id) => push_marker(&mut out, TAG_PURGE, log_id),
-            Self::Committed(log_id) => push_marker(&mut out, TAG_COMMITTED, log_id),
+            Self::TruncateAfter(Some(log_id)) => push_marker(&mut out, TAG_TRUNCATE_AFTER, *log_id),
+            Self::Purge(log_id) => push_marker(&mut out, TAG_PURGE, *log_id),
+            Self::Committed(log_id) => push_marker(&mut out, TAG_COMMITTED, *log_id),
         }
         Ok(out)
     }
@@ -992,7 +997,7 @@ mod tests {
         };
         let entry = ReplicatedRecord::Entry {
             log_id: ID,
-            body: EntryBody::Control(checkpoint),
+            body: EntryBody::Control(checkpoint.clone()),
         };
         let mut tail = vec![0x02];
         tail.extend_from_slice(&replica);
@@ -1059,7 +1064,7 @@ mod tests {
         let mut tail = vec![0x01];
         tail.extend_from_slice(&replica);
         let assignment = Control::FlusherAssignment(replica);
-        round_trip(control(assignment), &golden(0x04, &tail));
+        round_trip(control(assignment.clone()), &golden(0x04, &tail));
 
         let checkpoint = Control::Checkpoint {
             proposer: replica,
@@ -1074,7 +1079,7 @@ mod tests {
         tail.extend_from_slice(&[0x21, 0, 0, 0, 0, 0, 0, 0]);
         tail.extend_from_slice(&[0x02, 0x03, 0, 0, 0, 0, 0, 0]);
         tail.push(highest_kind);
-        round_trip(control(checkpoint), &golden(0x04, &tail));
+        round_trip(control(checkpoint.clone()), &golden(0x04, &tail));
 
         let block = Control::IdBlock {
             after: 0x0201,
@@ -1082,7 +1087,7 @@ mod tests {
         };
         let mut tail = vec![0x03, 0x01, 0x02, 0, 0, 0, 0, 0, 0];
         tail.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]);
-        round_trip(control(block), &golden(0x04, &tail));
+        round_trip(control(block.clone()), &golden(0x04, &tail));
         [assignment, checkpoint, block]
     }
 
@@ -1095,7 +1100,7 @@ mod tests {
         let [assignment, checkpoint, block] = first_three_kinds(0x03);
 
         assert_eq!(Control::HIGHEST_KIND, 0x03);
-        let kinds = [assignment, checkpoint, block].map(Control::kind);
+        let kinds = [assignment, checkpoint, block].map(|c| c.kind());
         assert_eq!(kinds, [0x01, 0x02, 0x03]);
     }
 
@@ -1128,10 +1133,10 @@ mod tests {
             0x00,
         ];
         assert_eq!(tail.len(), 1 + 28);
-        round_trip(control(config), &golden(0x04, &tail));
+        round_trip(control(config.clone()), &golden(0x04, &tail));
 
         assert_eq!(Control::HIGHEST_KIND, 0x04);
-        let kinds = [assignment, checkpoint, block, config].map(Control::kind);
+        let kinds = [assignment, checkpoint, block, config].map(|c| c.kind());
         assert_eq!(kinds, [0x01, 0x02, 0x03, 0x04]);
     }
 

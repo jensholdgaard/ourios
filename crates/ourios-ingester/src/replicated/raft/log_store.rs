@@ -86,7 +86,7 @@ impl Index {
         self.controls.drop_from(index);
         if self.last_purged.is_none_or(|p| index > p.index) {
             if let EntryPayload::Normal(GroupEntry::Control(control)) = &entry.payload {
-                self.controls.insert(index, *control);
+                self.controls.insert(index, control.clone());
             }
             self.entries.insert(index, entry);
         }
@@ -467,7 +467,7 @@ impl GroupLog {
         mutate: impl FnOnce(&mut Index),
         record: ReplicatedRecord<'_>,
     ) -> io::Result<()> {
-        let frame = codec::encode_marker(record)?;
+        let frame = codec::encode_marker(&record)?;
         let (done, rx) = oneshot::channel();
         let mutate = |index: &mut Index| {
             mutate(index);
@@ -584,7 +584,7 @@ impl RaftLogStorage<RaftTypes> for GroupLog {
         let Some(c) = committed else {
             return Ok(());
         };
-        let frame = codec::encode_marker(ReplicatedRecord::Committed(codec::wal_id(&c)))?;
+        let frame = codec::encode_marker(&ReplicatedRecord::Committed(codec::wal_id(&c)))?;
         let commit = |index: &mut Index| {
             index.commit(c);
             Ok(())

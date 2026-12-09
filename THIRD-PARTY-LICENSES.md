@@ -7509,9 +7509,9 @@ Used by:
 - `semver` 1.0.28 — <https://github.com/dtolnay/semver>
 - `seq-macro` 0.3.6 — <https://github.com/dtolnay/seq-macro>
 - `serde-saphyr` 1.3.0 — <https://github.com/bourumir-wyngs/serde-saphyr>
-- `serde` 1.0.229 — <https://github.com/serde-rs/serde>
-- `serde_core` 1.0.229 — <https://github.com/serde-rs/serde>
-- `serde_derive` 1.0.229 — <https://github.com/serde-rs/serde>
+- `serde` 1.0.230 — <https://github.com/serde-rs/serde>
+- `serde_core` 1.0.230 — <https://github.com/serde-rs/serde>
+- `serde_derive` 1.0.230 — <https://github.com/serde-rs/serde>
 - `serde_derive_internals` 0.30.0 — <https://github.com/serde-rs/serde>
 - `serde_json` 1.0.157 — <https://github.com/serde-rs/json>
 - `serde_urlencoded` 0.7.1 — <https://github.com/nox/serde_urlencoded>

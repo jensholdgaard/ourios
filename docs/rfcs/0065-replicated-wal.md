@@ -334,16 +334,21 @@ section:
 ```yaml
 compaction:
   wal:
+    peers: "${env:OURIOS_COMPACTION_WAL_PEERS}" # the voters: id=host:port,…
     tls: { ... }   # client mTLS for Erase; RFC 0030's TlsSection leaves
 ```
 
-Like the querier, it takes the voting layout, the voters' addresses
-included, from `wal/replicated/cluster.json`, so it needs no peer list;
-it calls `Erase` on a group's voters and follows the leader hint a
-non-leader answers with. `tls` holds the client certificate, whose
+Like the querier, it takes the voting layout (which voters each group
+has, and the routing) from `wal/replicated/cluster.json`, which records
+voter ids, not addresses; `peers` gives the addresses, in the
+receiver's `peers` format, and may list more than the layout's voters.
+It calls `Erase` on a group's voters and follows the leader hint a
+non-leader answers with; a voter `peers` does not name is skipped, as
+an unanswered one is. `tls` holds the client certificate, whose
 identity a voter checks against its `erase_clients`, and the CA it
 verifies the voters against. Every leaf is `${env:VAR}`-substitutable,
-with bare env under `OURIOS_COMPACTION_WAL_*`; `tls` is credentials. A
+with bare env under `OURIOS_COMPACTION_WAL_*`; `peers` may change at
+any time and `tls` is credentials. A
 compactor without `compaction.wal` still compacts a replicated store,
 but leaves every erasure request on it pending with an error naming
 the missing section: the rewrite alone does not stop a tail replica
@@ -1028,6 +1033,12 @@ the mass-failover time and vote-log batching as tuning signals.
 >   named in `parquet_unavailable`; no tail replica serves them (a
 >   pre-request row a flusher publishes after the confirming pass is
 >   RFC 0009 D3's residual, pinned by RFC0009.22, not this scenario)
+> - **And** a matching row acknowledged after the sweep's first erasure
+>   entry, in a file whose published entry stays paused through the
+>   rewrite, is not served once the sweep's second entry commits; and an
+>   `Erase` call delayed until the erasure has completed is refused
+>   `not_pending` with nothing appended, so the conversation's rows
+>   acknowledged afterwards are served
 
 > **Scenario RFC0065.29 — a log entry a replica cannot read stops it (B11)**
 > - **Given** a group WAL holding a flusher assignment, then a control
@@ -1738,8 +1749,8 @@ Each group has one object, `<bucket>/wal/replicated/groups/<g>/state.json`:
                      | upstream_template_byte_limit: u32 | upstream_association_limit: u16 |
   0x05 published     | proposer: uuid | key length: u16 | key | runs: u32 |
                      | runs × (seq: u64 | first index: u32 | count: u32) |
-  0x06 erasure       | tenant length: u16 | tenant | column length: u16 | column |
-                     | value length: u16 | value |
+  0x06 erasure       | request: u64 | tenant length: u16 | tenant |
+                     | column length: u32 | column | value length: u16 | value |
   ```
 
   - **Checkpoint.** `proposer` is the replica that proposed it, the cut
@@ -1842,16 +1853,23 @@ Each group has one object, `<bucket>/wal/replicated/groups/<g>/state.json`:
     positions are exact, never a covering range: a replica stops
     serving every row an applied published entry names (§6.7), so a
     position the file does not hold would be served by neither the tail
-    nor the store. A file whose runs do not fit one entry, within the
-    peer protocol's message bound (§6.8), is named by several published
-    entries with the same key, each naming some of its runs; a row
-    leaves the tail when the entry naming it applies.
-  - **Erasure.** One RFC 0047 §3.6 erasure: the tenant, the promoted
-    column the compactor matches it on (`attr.<key>` or
-    `resource.<key>`, as `auth.openfga.visibility.objects` names it)
-    and the value: the tenant and column 1 to 1024 bytes, the value 0
-    to 1024, since an erasure request may name the empty conversation
-    id (RFC 0047 §3.6). A record matches when the
+    nor the store. A file whose runs do not fit one entry is named by
+    several published entries with the same key, each naming some of
+    its runs; a row leaves the tail when the entry naming it applies.
+    An entry fits when its whole WAL record, tag, log id and kind byte
+    included, is within the WAL frame cap (RFC 0008 §6.2.2) and its
+    `Propose` request within the peer protocol's message bound (§6.8),
+    the smaller of the two deciding.
+  - **Erasure.** One RFC 0047 §3.6 erasure: `request`, the request
+    marker's write time in the store (Unix nanoseconds, the
+    `requested_at` the compactor measures settling from), which names
+    the request; the tenant; the promoted column the compactor matches
+    it on (`attr.<key>` or `resource.<key>`, as
+    `auth.openfga.visibility.objects` names it); and the value. The
+    tenant and column are at least 1 byte and the value may be empty,
+    since an erasure request may name the empty conversation id; their
+    lengths are bounded only by their fields and the WAL frame, so no
+    column name the configuration accepts is refused. A record matches when the
     column's projection of its attributes, the first value under the
     key as RFC 0022 §3.1 projects it, equals `value`, the rule the
     compactor's rewrite applies, so a replica decides it from the entry
@@ -2508,14 +2526,36 @@ never count toward an ack (learners, under §4.3's shape).
   matching rows below its position, and a flusher that has applied it
   writes none of them to a file it publishes afterwards. Mining is
   unchanged, so the rows are still mined; only serving and writing
-  skip them. A replica keeps each applied erasure until a checkpoint
-  whose cut is at or above the entry's position applies, since every
-  row below that cut is in the store and served from it alone; a
-  replica restored from a checkpoint below the entry applies the entry
-  again as it replays the log. The compactor proposes the entry with
-  `Erase` (§6.8) to each group's leader and treats its response, which
-  comes once the entry commits, as that group's confirmation; until
-  every group has confirmed, the erasure's rows phase is not done. So a cached
+  skip them. A replica keeps, per request, the latest applied entry's
+  position as that request's cutoff, until a checkpoint whose cut is
+  at or above it applies, since every row below that cut is in the
+  store and served from it alone; a replica restored from a checkpoint
+  below an entry applies the entry again as it replays the log.
+  **Two entries per sweep.** A sweep that works on a pending request
+  proposes an erasure entry with `Erase` (§6.8) to the leader of every
+  group the tenant routes to before its rewrite, and again after the
+  rewrite, each answered once the entry commits; the rows phase is
+  done only when the rewrite completed and every group has confirmed
+  the second. The first keeps the tail from serving a row the rewrite
+  is about to remove. The second closes what the first cannot: a
+  matching row acknowledged after the first entry and flushed to a
+  file whose published entry is still paused when the rewrite removes
+  it from that file would otherwise stay in the tail with nothing to
+  serve it in the store. **Residual:** a matching row acknowledged
+  between a sweep's first entry and its second is erased even if it
+  reached no file before the rewrite, an over-erasure of that
+  conversation bounded by the sweep, as RFC 0047 §3.6's "rows durable
+  at the rewrite" becomes "rows acknowledged before the second
+  entry" on this backend. Each later sweep's entries move the cutoff
+  as its rewrite reruns, so a retry needs no deduplication. **No entry
+  after completion.** The leader appends an erasure entry only while
+  the request's marker is in its rows phase with the entry's `request`
+  as its write time (§6.8), and the compactor moves the marker on only
+  after every group confirmed the second entry, so an `Erase` call
+  delayed past completion is refused rather than hiding the
+  conversation's new rows; only a call already past that check when
+  the marker moved can still append, moving the cutoff by at most its
+  own handling. So a cached
   tail copy never outlives an erasure: the case of a paused publication
   whose file the erasure has already rewritten is closed. Committing
   the entry does not prove that every flusher has applied it, though:
@@ -2785,22 +2825,21 @@ never count toward an ack (learners, under §4.3's shape).
      `INVALID_ARGUMENT`, `malformed`;
   4. that the tenant routes to the group (§6.1), else
      `FAILED_PRECONDITION`, `wrong_group`;
-  5. that the kind gate (§6.5) admits kind `0x06`, else `UNAVAILABLE`,
+  5. that the request's marker (RFC 0047 §3.6) is in the store, in its
+     rows phase, with `request` as its write time, else
+     `FAILED_PRECONDITION`, `not_pending`, or `UNAVAILABLE`,
+     `store_unavailable`, when the store cannot be read: an erasure
+     already done appends nothing more;
+  6. that the kind gate (§6.5) admits kind `0x06`, else `UNAVAILABLE`,
      `kind_unsupported`, which a rolling upgrade answers until every
      member reads the kind.
   An accepted entry is appended with `client_write`, and the answer
-  carries its log id once it commits. Each entry's position is its own
-  cutoff (§6.7), so a later entry for the same erasure hides matching
-  rows the earlier one let through. That is RFC 0047 §3.6's rule
-  carried onto the tail: an erasure covers the rows durable when its
-  rewrite runs, and a pending erasure reruns its rewrite on every
-  sweep, so a later sweep's store pass also removes rows the earlier
-  pass let through. The compactor proposes each sweep's entries just
-  before that sweep's rewrite, so the tail's cutoff and the store's
-  move together, and once the erasure completes no entry for it is
-  proposed again. A retry after a lost answer, or after `not_leader`
-  from a leader that may already have committed the entry, is that
-  later sweep, with no deduplication needed. The compactor tries the
+  carries its log id once it commits. Each entry's position is its
+  request's new cutoff, and the compactor proposes two per sweep, one
+  before its rewrite and one after (§6.7), so a retry after a lost
+  answer, or after `not_leader` from a leader that may already have
+  committed the entry, only moves the cutoff as the next entry would,
+  and needs no deduplication. The compactor tries the
   group's voters in the layout's order and follows `not_leader`'s
   hint; a call that gets no answer, or whose connection fails, moves on
   to the next voter, as `Forward` does, so one voter down does not hold

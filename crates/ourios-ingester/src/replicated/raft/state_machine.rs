@@ -141,20 +141,20 @@ impl State {
                 Ok(None)
             }
             EntryPayload::Normal(GroupEntry::Control(control)) => {
-                self.apply_control(log_id, control)
+                self.apply_control(log_id, &control)
             }
             EntryPayload::Normal(GroupEntry::Batch(batch)) => Ok(Some(AppliedEvent::Batch(batch))),
             EntryPayload::Blank => Ok(None),
         }
     }
 
-    fn apply_control(&mut self, at: LogId, control: Control) -> io::Result<Option<AppliedEvent>> {
+    fn apply_control(&mut self, at: LogId, control: &Control) -> io::Result<Option<AppliedEvent>> {
         let kind = control.kind();
         if kind > self.group.highest_kind {
             self.group.highest_kind = kind;
             self.history.changed(at.index, Change::HighestKind(kind));
         }
-        match control {
+        match *control {
             Control::FlusherAssignment(replica) => {
                 let flusher = NodeId::from(Uuid::from_bytes(replica));
                 self.group.flusher = Some(flusher);

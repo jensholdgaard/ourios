@@ -1201,12 +1201,10 @@ mod tests {
 
     #[test]
     fn an_entry_slot_holding_a_marker_is_refused() {
-        let marker =
-            codec::encode_marker(ourios_wal::ReplicatedRecord::Purge(ourios_wal::RaftLogId {
-                term: 1,
-                index: 2,
-            }))
-            .expect("marker");
+        let marker = codec::encode_marker(&ourios_wal::ReplicatedRecord::Purge(
+            ourios_wal::RaftLogId { term: 1, index: 2 },
+        ))
+        .expect("marker");
         assert!(decode_entry(&marker).is_err());
     }
 

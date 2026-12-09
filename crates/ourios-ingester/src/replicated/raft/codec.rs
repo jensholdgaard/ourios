@@ -73,7 +73,7 @@ pub(super) fn encode_entry(entry: &Entry) -> io::Result<Vec<u8>> {
             batch: timed.batch.as_bytes(),
         },
         EntryPayload::Normal(GroupEntry::Control(control)) => {
-            EntryBody::Control(checked(*control)?)
+            EntryBody::Control(checked(control.clone())?)
         }
         EntryPayload::Membership(m) => {
             membership = encode_membership(m)?;
@@ -87,7 +87,7 @@ pub(super) fn encode_entry(entry: &Entry) -> io::Result<Vec<u8>> {
 }
 
 /// The frame payload of a truncate, purge or committed marker.
-pub(super) fn encode_marker(record: ReplicatedRecord<'_>) -> io::Result<Vec<u8>> {
+pub(super) fn encode_marker(record: &ReplicatedRecord<'_>) -> io::Result<Vec<u8>> {
     record.encode().map_err(invalid)
 }
 
@@ -249,7 +249,7 @@ mod tests {
         let flusher = Control::FlusherAssignment(*id(4).uuid().as_bytes());
         let entry = Entry {
             log_id: log_id(3, 7),
-            payload: EntryPayload::Normal(GroupEntry::Control(flusher)),
+            payload: EntryPayload::Normal(GroupEntry::Control(flusher.clone())),
         };
         let record = ReplicatedRecord::Entry {
             log_id: RaftLogId { term: 3, index: 7 },
@@ -398,7 +398,7 @@ mod tests {
             (ReplicatedRecord::Committed(wal), Replayed::Committed(id)),
         ];
         for (record, expected) in cases {
-            let bytes = encode_marker(record).expect("encode");
+            let bytes = encode_marker(&record).expect("encode");
             assert_eq!(decode(&bytes).expect("decode"), expected);
         }
     }

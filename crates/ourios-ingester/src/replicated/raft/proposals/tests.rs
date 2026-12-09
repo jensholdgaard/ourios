@@ -44,7 +44,7 @@ impl Log {
         let entries = (1..=10)
             .map(|index| {
                 let payload = match controls.get(&index) {
-                    Some(control) => EntryPayload::Normal(GroupEntry::Control(*control)),
+                    Some(control) => EntryPayload::Normal(GroupEntry::Control(control.clone())),
                     None => EntryPayload::Blank,
                 };
                 (

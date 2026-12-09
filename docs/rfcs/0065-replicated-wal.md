@@ -1264,6 +1264,17 @@ the mass-failover time and vote-log batching as tuning signals.
 >   with runs out of order or overlapping, is refused with nothing
 >   appended
 
+> **Scenario RFC0065.37 — only an erase client can erase (B12)**
+> - **Given** a group whose voters list one compactor identity in
+>   `erase_clients`, and a group whose voters list none
+> - **When** `Erase` is called with a well-formed entry by the listed
+>   identity, by an unlisted one, by a replica's own certificate and by
+>   a querier's, and the listed identity calls `Tail`
+> - **Then** only the listed identity's call appends an entry; every
+>   other call, and every call to the group with an empty
+>   `erase_clients`, gets `PERMISSION_DENIED` with nothing appended, and
+>   the listed identity's `Tail` call is denied too
+
 ## 6. Proposed design
 
 > **`openraft` is the design (§4.3, §4.4).** §6.2–§6.4 below
@@ -1838,7 +1849,9 @@ Each group has one object, `<bucket>/wal/replicated/groups/<g>/state.json`:
   - **Erasure.** One RFC 0047 §3.6 erasure: the tenant, the promoted
     column the compactor matches it on (`attr.<key>` or
     `resource.<key>`, as `auth.openfga.visibility.objects` names it)
-    and the value, each 1 to 1024 bytes. A record matches when the
+    and the value: the tenant and column 1 to 1024 bytes, the value 0
+    to 1024, since an erasure request may name the empty conversation
+    id (RFC 0047 §3.6). A record matches when the
     column's projection of its attributes, the first value under the
     key as RFC 0022 §3.1 projects it, equals `value`, the rule the
     compactor's rewrite applies, so a replica decides it from the entry
@@ -2767,23 +2780,33 @@ never count toward an ack (learners, under §4.3's shape).
   2. that it leads the group, else `UNAVAILABLE`, `not_leader`, with its
      leader hint in `ourios-leader` as `Forward` gives it;
   3. that `entry` is kind `0x06` with a body that decodes exactly to the
-     layout of §6.5, each string 1 to 1024 bytes of UTF-8 and the column
-     starting `attr.` or `resource.`, else `INVALID_ARGUMENT`,
-     `malformed`;
+     layout of §6.5, each string UTF-8 within the lengths it gives
+     and the column starting `attr.` or `resource.`, else
+     `INVALID_ARGUMENT`, `malformed`;
   4. that the tenant routes to the group (§6.1), else
      `FAILED_PRECONDITION`, `wrong_group`;
   5. that the kind gate (§6.5) admits kind `0x06`, else `UNAVAILABLE`,
      `kind_unsupported`, which a rolling upgrade answers until every
      member reads the kind.
   An accepted entry is appended with `client_write`, and the answer
-  carries its log id once it commits. Applying the same erasure twice
-  serves and writes exactly what applying it once does, so a compactor
-  that retries after an answer it lost, or after `not_leader` from a
-  leader that may already have committed the entry, needs no
-  deduplication. The compactor tries the group's voters in the
-  layout's order, follows `not_leader`'s hint, and treats every other
-  refusal and every unanswered call as this sweep's failure for the
-  erasure, which stays pending and is retried on the next sweep.
+  carries its log id once it commits. Each entry's position is its own
+  cutoff (§6.7), so a later entry for the same erasure hides matching
+  rows the earlier one let through. That is RFC 0047 §3.6's rule
+  carried onto the tail: an erasure covers the rows durable when its
+  rewrite runs, and a pending erasure reruns its rewrite on every
+  sweep, so a later sweep's store pass also removes rows the earlier
+  pass let through. The compactor proposes each sweep's entries just
+  before that sweep's rewrite, so the tail's cutoff and the store's
+  move together, and once the erasure completes no entry for it is
+  proposed again. A retry after a lost answer, or after `not_leader`
+  from a leader that may already have committed the entry, is that
+  later sweep, with no deduplication needed. The compactor tries the
+  group's voters in the layout's order and follows `not_leader`'s
+  hint; a call that gets no answer, or whose connection fails, moves on
+  to the next voter, as `Forward` does, so one voter down does not hold
+  the erasure back while the others hold the group. Any other refusal,
+  or no confirmation from any voter, fails the erasure for this sweep;
+  it stays pending and is retried on the next.
 - Replication runs over `StreamAppend`, one bidirectional stream per
   `openraft` replication session, so the leader sends appends without
   waiting for the answers to earlier ones (§4.6). Every message on the
@@ -3009,6 +3032,15 @@ from rows.
   the object and `seeded`, and faults that commit a create of the lock
   or the object but lose its reply.
 - RFC0065.17: `deploy/helm/render-tests.sh`.
+- RFC0065.28 and .36: the in-process cluster with a tail learner on
+  the in-memory store, with a failpoint that pauses the flusher between
+  a file's write and its published entry's `Propose`, and checkpoints
+  driven by the test, so a query runs while a published entry is
+  applied and no checkpoint has passed it; .28's outage arm takes the
+  store down with the existing outage switch. .36's refusal arms are
+  `Propose` message tests beside the transport's other refusals.
+- RFC0065.37: peer-protocol tests beside the `Tail` gate's, over
+  loopback mTLS with test certificates for each identity.
 - RFC0065.18, .19: `criterion`-style load runs on the in-process
   cluster (ack latency with and without tail load; tail throughput with
   one and two tail replicas), indicative on the CI runner first.

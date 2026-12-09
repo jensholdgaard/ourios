@@ -173,3 +173,20 @@ fn rfc0065_36_a_published_row_is_served_from_the_store_only() {
          names its key until a checkpoint passes it; bad proposals are refused"
     );
 }
+
+/// Scenario RFC0065.37 — only an erase client can erase (B12). Given one
+/// group whose voters list a compactor identity in `erase_clients` and
+/// one whose voters list none, when `Erase` is called by the listed
+/// identity, an unlisted one, a replica's certificate and a querier's,
+/// then only the listed identity's call appends; every other call, and
+/// every call to the group without `erase_clients`, is
+/// `PERMISSION_DENIED` with nothing appended, and the listed identity
+/// may not call `Tail`.
+#[test]
+#[ignore = "RFC0065.37 stub — implemented with the Erase call"]
+fn rfc0065_37_only_an_erase_client_can_erase() {
+    todo!(
+        "RFC0065.37 — Erase admits only erase_clients identities, which may call \
+         nothing else"
+    );
+}

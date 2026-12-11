@@ -178,6 +178,13 @@ impl State {
                 let config = self.apply_miner_config(at, body)?;
                 Ok(Some(AppliedEvent::MinerConfig(config)))
             }
+            // Read only by a build that applies them (`Control::HIGHEST_KIND`);
+            // one that reached here would otherwise skip an entry every
+            // replica must apply, so it stops instead (§6.5).
+            Control::Published(_) | Control::Erasure(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("control kind 0x{kind:02x} at {at} is not applied by this build"),
+            )),
         }
     }
 

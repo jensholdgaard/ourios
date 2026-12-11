@@ -50,9 +50,11 @@ fn checked(control: Control) -> io::Result<Control> {
         Control::MinerConfig(body) => GroupMinerConfig::new(body)
             .map(|_| control)
             .map_err(|e| invalid(format!("miner configuration: {e}"))),
-        Control::FlusherAssignment(_) | Control::Checkpoint { .. } | Control::IdBlock { .. } => {
-            Ok(control)
-        }
+        Control::FlusherAssignment(_)
+        | Control::Checkpoint { .. }
+        | Control::IdBlock { .. }
+        | Control::Published(_)
+        | Control::Erasure(_) => Ok(control),
     }
 }
 

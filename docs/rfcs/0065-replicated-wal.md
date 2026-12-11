@@ -2536,8 +2536,10 @@ never count toward an ack (learners, under §4.3's shape).
   matching rows below its position, and a flusher that has applied it
   writes none of them to a file it publishes afterwards. Mining is
   unchanged, so the rows are still mined; only serving and writing
-  skip them. A replica keeps, per request, the latest applied entry's
-  position as that request's cutoff, until a checkpoint whose cut is
+  skip them. A request is identified by its tenant, column, value and
+  `request` together, never by `request` alone, since two markers can
+  share a write time; a replica keeps, per request, the latest applied
+  entry's position as that request's cutoff, until a checkpoint whose cut is
   at or above it applies, since every row below that cut is in the
   store and served from it alone; a replica restored from a checkpoint
   below an entry applies the entry again as it replays the log.

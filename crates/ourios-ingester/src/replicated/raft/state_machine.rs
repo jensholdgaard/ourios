@@ -73,6 +73,9 @@ pub enum AppliedEvent {
     /// A snapshot installed in place of the log through this position:
     /// the entries below it never reach the miner.
     Installed(GroupState),
+    /// A file the flusher in force published, and the positions it holds
+    /// (RFC 0065 §6.7).
+    Published(ourios_wal::Published),
 }
 
 /// One [`AppliedEvent`] and the log position it applied at.
@@ -178,10 +181,17 @@ impl State {
                 let config = self.apply_miner_config(at, body)?;
                 Ok(Some(AppliedEvent::MinerConfig(config)))
             }
-            // Read only by a build that applies them (`Control::HIGHEST_KIND`);
+            Control::Published(ref published) => {
+                // As for a checkpoint, only the flusher in force publishes;
+                // every replica ignores another's entry alike (§6.7).
+                let proposer = NodeId::from(Uuid::from_bytes(published.proposer));
+                let applies = self.group.flusher == Some(proposer);
+                Ok(applies.then(|| AppliedEvent::Published(published.clone())))
+            }
+            // Read only by a build that applies it (`Control::HIGHEST_KIND`);
             // one that reached here would otherwise skip an entry every
             // replica must apply, so it stops instead (§6.5).
-            Control::Published(_) | Control::Erasure(_) => Err(io::Error::new(
+            Control::Erasure(_) => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("control kind 0x{kind:02x} at {at} is not applied by this build"),
             )),
@@ -1203,6 +1213,42 @@ mod tests {
         std::iter::from_fn(|| received.try_recv().ok())
             .map(|applied| (applied.at.index, applied.event))
             .collect()
+    }
+
+    fn published_by(index: u64, replica: u64) -> EntryResponder<RaftTypes> {
+        let published = ourios_wal::Published {
+            proposer: *NodeId::from(replica).uuid().as_bytes(),
+            key: format!("data/tenant_id=acme/{replica}.parquet"),
+            runs: vec![ourios_wal::PublishedRun {
+                seq: 1,
+                first_index: 0,
+                count: 1,
+            }],
+        };
+        let control = GroupEntry::Control(Control::Published(published));
+        entry(index, EntryPayload::Normal(control))
+    }
+
+    /// RFC 0065 §6.7: only the flusher in force publishes. Its published
+    /// entry reaches the follow task; one another replica proposed is
+    /// ignored, alike on every replica, as a checkpoint's is.
+    #[tokio::test]
+    async fn only_the_flusher_in_forces_published_entry_is_applied() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut sm, mut received) = mining(dir.path(), 16);
+        apply(&mut sm, vec![assign(1, 7)]).await;
+
+        apply(&mut sm, vec![published_by(2, 8), published_by(3, 7)]).await;
+
+        let published: Vec<(u64, String)> = drained(&mut received)
+            .into_iter()
+            .filter_map(|(at, event)| match event {
+                AppliedEvent::Published(entry) => Some((at, entry.key)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(published, [(3, "data/tenant_id=acme/7.parquet".to_owned())]);
+        assert_eq!(sm.state().group.highest_kind, 0x05);
     }
 
     fn batch_bytes() -> TimedBatch {

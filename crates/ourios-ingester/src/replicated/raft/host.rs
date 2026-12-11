@@ -491,14 +491,18 @@ struct Keeping {
 }
 
 impl Keeping {
-    /// Keep what the entry at `index` mined, then drop what an applied
-    /// checkpoint's `cut` passes; then publish, as the replica `assigned`
+    /// Keep what the entry at `index` mined, record a published entry
+    /// applied at it, then drop what an applied checkpoint's `cut` passes;
+    /// then publish, as the replica `assigned`
     /// by a flusher assignment at this entry allows.
-    fn keep(&self, index: u64, out: &Mined, applied: Applying) {
+    fn keep(&self, index: u64, out: &Mined, applied: &Applying) {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         let before = kept.dropped();
         if !(out.audit.is_empty() && out.rows.is_empty()) {
             kept.keep(index, out.clone());
+        }
+        if let Some(published) = &applied.published {
+            kept.publish(index, published);
         }
         if let Some(cut) = applied.cut {
             kept.checkpoint(cut);
@@ -553,12 +557,14 @@ impl Keeping {
 }
 
 /// What an applied event changes besides the miner's output.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Applying {
     /// The cut of a checkpoint applied at it.
     cut: Option<u64>,
     /// The replica a flusher assignment applied at it names.
     assigned: Option<NodeId>,
+    /// The published entry applied at it (RFC 0065 §6.7).
+    published: Option<ourios_wal::Published>,
 }
 
 impl Applying {
@@ -570,6 +576,10 @@ impl Applying {
             },
             AppliedEvent::Flusher(replica) => Self {
                 assigned: Some(*replica),
+                ..Self::default()
+            },
+            AppliedEvent::Published(published) => Self {
+                published: Some(published.clone()),
                 ..Self::default()
             },
             _ => Self::default(),
@@ -751,7 +761,7 @@ impl Follow {
                 None => (miner.next_held(), Applying::default()),
             };
             if let Some(Ok(out)) = &followed {
-                keeping.keep(index, out, applying);
+                keeping.keep(index, out, &applying);
             }
             (miner, followed)
         });
@@ -1631,7 +1641,7 @@ mod tests {
             ..Applying::default()
         };
         std::thread::scope(|scope| {
-            let step = scope.spawn(|| keeping.keep(*index, mined, assigned));
+            let step = scope.spawn(|| keeping.keep(*index, mined, &assigned));
             held.reached.recv().expect("publication is writing");
             let free = (0..50).any(|_| {
                 let free = kept.try_lock().is_ok();

@@ -110,8 +110,9 @@ impl Follow {
         let applying = Applying {
             cut: Some(at.index),
             assigned: state.flusher,
+            published: None,
         };
-        let keep = move || keeping.keep(at.index, &Mined::default(), applying);
+        let keep = move || keeping.keep(at.index, &Mined::default(), &applying);
         tokio::task::spawn_blocking(keep).await.ok()?;
         let mut replay = Replay::from_snapshot(at, state);
         for index in at.index + 1..=through {

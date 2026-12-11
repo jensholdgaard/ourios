@@ -409,8 +409,12 @@ fn a_published_entry_below_the_cut_is_ignored() {
     let tenant = acme();
     let rows: Vec<MinedRow> = selected(&log, &scan(&tenant, 0, 9))
         .into_iter()
-        .filter(|r| r.position.seq <= 2)
+        .filter(|r| r.position.seq <= 4)
         .collect();
+    assert!(
+        !rows.is_empty(),
+        "the fixture has a batch at or below the cut"
+    );
     kept.checkpoint(4);
 
     kept.publish(5, &published("data/tenant_id=acme/f.parquet", &rows));

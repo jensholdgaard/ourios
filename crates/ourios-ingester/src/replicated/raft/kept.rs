@@ -150,7 +150,12 @@ impl Kept {
     /// Record the published entry applied at log index `at` (RFC 0065
     /// §6.7): a read at or above `at` is served none of the rows it names.
     pub fn publish(&mut self, at: u64, published: &Published) {
-        self.published.record(at, published);
+        // Every row it names is below the cut, so in the store and no
+        // longer kept; a replay after a restore must not bring back a key
+        // the checkpoint behind the restore already retired.
+        if published.highest_seq() > self.cut {
+            self.published.record(at, published);
+        }
     }
 
     /// The keys of `tenant`'s files a read at `read` is told to list

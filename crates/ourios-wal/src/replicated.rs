@@ -307,7 +307,7 @@ impl Eq for MinerConfigV1 {}
 impl Control {
     /// The highest control kind this codec reads; every lower one is read
     /// too (RFC 0065 §6.8).
-    pub const HIGHEST_KIND: u8 = KIND_MINER_CONFIG;
+    pub const HIGHEST_KIND: u8 = KIND_PUBLISHED;
 
     /// The entry's kind byte.
     #[must_use]
@@ -1165,6 +1165,8 @@ mod tests {
     /// are the fields in order, each `f32` as its IEEE 754 bits and
     /// `upstream_templates` `1` for observe (RFC 0065 §6.5).
     #[test]
+    #[ignore = "superseded: the highest kind is 0x05, the published entry (RFC 0065 §6.5); \
+                see every_control_kind_through_published_encodes_to_the_documented_bytes"]
     fn every_control_kind_encodes_to_the_documented_bytes() {
         let [assignment, checkpoint, block] = first_three_kinds(0x04);
 
@@ -1180,6 +1182,40 @@ mod tests {
         assert_eq!(Control::HIGHEST_KIND, 0x04);
         let kinds = [assignment, checkpoint, block, config].map(|c| c.kind());
         assert_eq!(kinds, [0x01, 0x02, 0x03, 0x04]);
+    }
+
+    /// Every kind through the published entry, `0x05`, each round-tripping
+    /// through a whole record: the published entry's body is its proposer,
+    /// its key after a `u16` length, and its runs after a `u32` count
+    /// (RFC 0065 §6.5).
+    #[test]
+    fn every_control_kind_through_published_encodes_to_the_documented_bytes() {
+        let [assignment, checkpoint, block] = first_three_kinds(0x05);
+        let config = Control::MinerConfig(miner_config());
+        let config_tail = [
+            0x04, 0x33, 0x33, 0x33, 0x3f, 0xcd, 0xcc, 0xcc, 0x3e, 0x00, 0x01, 0x00, 0x00, 0x02,
+            0x64, 0x00, 0x20, 0x4e, 0x00, 0x00, 0x00, 0x02, 0x01, 0x00, 0x20, 0x00, 0x00, 0x04,
+            0x00,
+        ];
+        round_trip(control(config.clone()), &golden(0x04, &config_tail));
+        let published = Control::Published(Published {
+            proposer: [9; 16],
+            key: "k".to_owned(),
+            runs: vec![PublishedRun {
+                seq: 2,
+                first_index: 1,
+                count: 3,
+            }],
+        });
+        let mut tail = vec![0x05];
+        tail.extend_from_slice(&[9; 16]);
+        tail.extend_from_slice(&[1, 0, b'k', 1, 0, 0, 0]);
+        tail.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0]);
+        round_trip(control(published.clone()), &golden(0x04, &tail));
+
+        assert_eq!(Control::HIGHEST_KIND, 0x05);
+        let kinds = [assignment, checkpoint, block, config, published].map(|c| c.kind());
+        assert_eq!(kinds, [0x01, 0x02, 0x03, 0x04, 0x05]);
     }
 
     fn miner_config_payload(config: MinerConfigV1) -> Vec<u8> {

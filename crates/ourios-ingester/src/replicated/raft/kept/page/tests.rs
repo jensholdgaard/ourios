@@ -398,3 +398,26 @@ fn published_keys_are_the_asking_tenants_only() {
         ["data/tenant_id=globex/year=2026/c.parquet"]
     );
 }
+
+/// A published entry replayed after a restore whose cut is at or above
+/// every `seq` it names hides nothing and names no key: its rows are below
+/// the cut, read from the store, and the checkpoint that would have
+/// retired it is already behind the restore.
+#[test]
+fn a_published_entry_below_the_cut_is_ignored() {
+    let (mut kept, _, log) = mined(&entries(10), 0);
+    let tenant = acme();
+    let rows: Vec<MinedRow> = selected(&log, &scan(&tenant, 0, 9))
+        .into_iter()
+        .filter(|r| r.position.seq <= 4)
+        .collect();
+    assert!(
+        !rows.is_empty(),
+        "the fixture has a batch at or below the cut"
+    );
+    kept.checkpoint(4);
+
+    kept.publish(5, &published("data/tenant_id=acme/f.parquet", &rows));
+
+    assert!(kept.published_keys(9, &tenant).is_empty());
+}

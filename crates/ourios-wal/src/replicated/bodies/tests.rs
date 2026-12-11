@@ -160,6 +160,8 @@ fn a_truncated_or_overlong_body_is_refused() {
 /// Until a build applies them, it reads neither kind: a replica refuses
 /// the entry rather than skip it (§6.5).
 #[test]
+#[ignore = "superseded: the build reads the published kind, 0x05, from the slice that applies \
+            it; see a_build_below_the_erasure_kind_neither_reads_nor_writes_it"]
 fn a_build_below_their_kinds_reads_neither_as_known() {
     let entries = [
         Control::Published(published(vec![run(1, 0, 1)])),
@@ -178,6 +180,8 @@ fn a_build_below_their_kinds_reads_neither_as_known() {
 /// Nor does it write them: a record this build could not read back would
 /// stop its group reopening.
 #[test]
+#[ignore = "superseded: the build reads and writes the published kind, 0x05, from the slice \
+            that applies it; see a_build_below_the_erasure_kind_neither_reads_nor_writes_it"]
 fn a_build_below_their_kinds_encodes_neither() {
     use super::super::{EntryBody, RaftLogId, ReplicatedRecord};
 
@@ -196,4 +200,33 @@ fn a_build_below_their_kinds_encodes_neither() {
             Err(ReplicatedRecordError::UnknownControlKind { found: f }) if f == found
         ));
     }
+}
+
+/// A build that applies published entries but not erasures reads and
+/// writes the one and refuses the other both ways (§6.5).
+#[test]
+fn a_build_below_the_erasure_kind_neither_reads_nor_writes_it() {
+    use super::super::{EntryBody, RaftLogId, ReplicatedRecord};
+
+    let record = |entry: Control| ReplicatedRecord::Entry {
+        log_id: RaftLogId { term: 1, index: 1 },
+        body: EntryBody::Control(entry),
+    };
+    let published = Control::Published(published(vec![run(1, 0, 1)]));
+    assert_eq!(
+        Control::from_bytes(&published.to_bytes()),
+        Ok(published.clone())
+    );
+    assert!(record(published).encode().is_ok());
+
+    let erasure = Control::Erasure(erasure("attr.c", "v"));
+    assert!(erasure.kind() > Control::HIGHEST_KIND);
+    let unknown = ReplicatedRecordError::UnknownControlKind {
+        found: KIND_ERASURE,
+    };
+    assert_eq!(
+        Control::from_bytes(&erasure.to_bytes()),
+        Err(unknown.clone())
+    );
+    assert_eq!(record(erasure).encode(), Err(unknown));
 }

@@ -1654,6 +1654,60 @@ mod tests {
         });
     }
 
+    /// The follow task records an applied published entry in `Kept`: reads
+    /// at or above it are told its key, reads below are not, and the
+    /// checkpoint that passes its rows retires it (RFC 0065 §6.7).
+    #[test]
+    fn a_step_records_its_published_entry_until_a_checkpoint_passes_it() {
+        let kept: Arc<Mutex<Kept>> = Arc::default();
+        let keeping = Keeping {
+            group: 0,
+            kept: Arc::clone(&kept),
+            drops: Meters::global().kept(),
+            flushing: None,
+        };
+        let log = mined_log(&entries(4));
+        for (index, mined) in &log {
+            keeping.keep(*index, mined, &Applying::default());
+        }
+        let seq = log
+            .iter()
+            .find(|(_, mined)| !mined.rows.is_empty())
+            .map(|(index, _)| *index)
+            .expect("a batch");
+        let key = "data/tenant_id=acme/f.parquet";
+        let at = log.last().map_or(0, |(index, _)| index + 1);
+        let published = Applying {
+            published: Some(ourios_wal::Published {
+                proposer: [7; 16],
+                key: key.to_owned(),
+                runs: vec![ourios_wal::PublishedRun {
+                    seq,
+                    first_index: 0,
+                    count: 1,
+                }],
+            }),
+            ..Applying::default()
+        };
+        let tenant = TenantId::new("acme");
+        let keys = |read| {
+            kept.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .published_keys(read, &tenant)
+        };
+
+        keeping.keep(at, &Mined::default(), &published);
+        assert!(keys(at - 1).is_empty(), "below the entry");
+        assert_eq!(keys(at), [key]);
+
+        let passed = Applying {
+            cut: Some(seq),
+            ..Applying::default()
+        };
+        keeping.keep(at + 1, &Mined::default(), &passed);
+        assert!(keys(at + 1).is_empty(), "retired by the checkpoint");
+    }
+
     /// A log that holds no entry.
     struct EmptyLog;
 

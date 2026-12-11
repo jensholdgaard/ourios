@@ -1192,7 +1192,12 @@ mod tests {
     fn every_control_kind_through_published_encodes_to_the_documented_bytes() {
         let [assignment, checkpoint, block] = first_three_kinds(0x05);
         let config = Control::MinerConfig(miner_config());
-        round_trip(control(config.clone()), &golden(0x04, &config.to_bytes()));
+        let config_tail = [
+            0x04, 0x33, 0x33, 0x33, 0x3f, 0xcd, 0xcc, 0xcc, 0x3e, 0x00, 0x01, 0x00, 0x00, 0x02,
+            0x64, 0x00, 0x20, 0x4e, 0x00, 0x00, 0x00, 0x02, 0x01, 0x00, 0x20, 0x00, 0x00, 0x04,
+            0x00,
+        ];
+        round_trip(control(config.clone()), &golden(0x04, &config_tail));
         let published = Control::Published(Published {
             proposer: [9; 16],
             key: "k".to_owned(),

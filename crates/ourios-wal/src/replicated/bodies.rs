@@ -61,31 +61,12 @@ impl Published {
     }
 
     pub(super) fn check(&self) -> Result<(), ReplicatedRecordError> {
-        let invalid = |why| Err(invalid(super::KIND_PUBLISHED, why));
-        if self.key.is_empty() || self.key.len() > MAX_KEY_LEN {
-            return invalid("key is not 1 to 1024 bytes");
-        }
-        if self.runs.is_empty() || u32::try_from(self.runs.len()).is_err() {
-            return invalid("runs is not 1 to 2^32 - 1");
-        }
-        let mut previous: Option<PublishedRun> = None;
-        for &run in &self.runs {
-            if run.count == 0 {
-                return invalid("a run has no records");
-            }
-            if run.end() > u64::from(u32::MAX) + 1 {
-                return invalid("a run ends past the last record index");
-            }
-            if let Some(before) = previous {
-                let after = run.seq > before.seq
-                    || (run.seq == before.seq && u64::from(run.first_index) >= before.end());
-                if !after {
-                    return invalid("runs are out of order or overlap");
-                }
-            }
-            previous = Some(run);
-        }
-        Ok(())
+        let fault = if self.key.is_empty() || self.key.len() > MAX_KEY_LEN {
+            Some("key is not 1 to 1024 bytes")
+        } else {
+            runs_fault(&self.runs)
+        };
+        fault.map_or(Ok(()), |why| Err(invalid(super::KIND_PUBLISHED, why)))
     }
 
     pub(super) fn write(&self, out: &mut Vec<u8>) {
@@ -175,6 +156,34 @@ impl Erasure {
         };
         erasure.check().map(|()| erasure)
     }
+}
+
+/// Why `runs` cannot be a published entry's: none, too many, a run
+/// with no records or past the last index, or two out of order or
+/// overlapping.
+fn runs_fault(runs: &[PublishedRun]) -> Option<&'static str> {
+    if runs.is_empty() || u32::try_from(runs.len()).is_err() {
+        return Some("runs is not 1 to 2^32 - 1");
+    }
+    runs.iter().find_map(|&run| run_fault(run)).or_else(|| {
+        let ordered = runs.windows(2).all(|pair| follows(pair[0], pair[1]));
+        (!ordered).then_some("runs are out of order or overlap")
+    })
+}
+
+fn run_fault(run: PublishedRun) -> Option<&'static str> {
+    if run.count == 0 {
+        Some("a run has no records")
+    } else if run.end() > u64::from(u32::MAX) + 1 {
+        Some("a run ends past the last record index")
+    } else {
+        None
+    }
+}
+
+/// Whether `run` starts past where `before` ends.
+fn follows(before: PublishedRun, run: PublishedRun) -> bool {
+    run.seq > before.seq || (run.seq == before.seq && u64::from(run.first_index) >= before.end())
 }
 
 /// `text`, after its length as a `u16`; [`Published::check`] and

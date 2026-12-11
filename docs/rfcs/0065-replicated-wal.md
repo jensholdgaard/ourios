@@ -2734,7 +2734,8 @@ never count toward an ack (learners, under §4.3's shape).
      `0x02` with a 33-byte body, or kind `0x05` with a body that decodes
      exactly to the layout of §6.5 with its runs in ascending order,
      not overlapping and each `count` at least 1, whose `proposer` is
-     the request's, else `INVALID_ARGUMENT`, `malformed`;
+     the request's, and which fits a WAL frame (RFC 0008's cap) with
+     its record's tag and log id, else `INVALID_ARGUMENT`, `malformed`;
   4. that `proposer` is the flusher named by the latest assignment in
      its log, committed or not, or by its snapshot record when its log
      holds none, else `FAILED_PRECONDITION`, `not_flusher`;
@@ -2747,7 +2748,14 @@ never count toward an ack (learners, under §4.3's shape).
      the cut; for a published entry, that every run's `seq` is the log
      index of a batch entry in its log at or below its commit index and
      above the cut of the last checkpoint it applied; else
-     `FAILED_PRECONDITION`, `stale`.
+     `FAILED_PRECONDITION`, `stale`;
+  6. for a published entry while its log has never held kind `0x05`,
+     that the kind gate (§6.5) admits the kind, else `UNAVAILABLE`,
+     `kind_unsupported`, which a rolling upgrade answers until every
+     member reads the kind; the flusher proposes the entry again
+     later, and its rows stay in the tail until then. A gate round
+     waits on the members, so the leader checks 2 and 5 again after
+     it, as they stand once it ends.
 
   The peer certificate admits the caller to the protocol, as for every
   peer call; it shows the caller is a cluster member, not which one,

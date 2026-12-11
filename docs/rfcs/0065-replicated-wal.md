@@ -239,6 +239,7 @@ receiver:
       replication_factor: 3                     # voters per group: 3 or 5
       tail_replicas: 1                          # learners per group from the tail pool, ≥ 1
       tail_clients: "${env:OURIOS_RECEIVER_WAL_TAIL_CLIENTS}" # querier certificate identities allowed to call Tail
+      erase_clients: "${env:OURIOS_RECEIVER_WAL_ERASE_CLIENTS}" # compactor certificate identities allowed to call Erase
       tls: { ... }                              # peer mTLS; RFC 0030's TlsSection leaves
       heartbeat_interval_ms: 50                 # Raft heartbeat, and each append's deadline
       election_timeout_min_ms: 150              # a follower's wait for the leader, drawn
@@ -263,10 +264,13 @@ never publish to Parquet. Timing knobs depend on the design and are
 listed in §6. Classification under RFC 0004: `backend` is a deployment
 choice; `groups` and `replication_factor` are layout and durability
 choices fixed at first start (§6.1); `tail_peers`, `tail_replicas` and
-`tail_clients` may change at any time (§6.1); the rest are locations
-and credentials. `tail_clients` is a comma-separated list of
-certificate identities and must be non-empty, since without it no
-querier could read the tail (§6.8).
+`tail_clients` and `erase_clients` may change at any time (§6.1); the
+rest are locations and credentials. `tail_clients` is a comma-separated
+list of certificate identities and must be non-empty, since without it
+no querier could read the tail (§6.8). `erase_clients` has the same
+format and may be empty: a cluster whose compactor never erases
+(RFC 0047 §3.6) admits no one to `Erase`, and an erasure requested of
+it stays pending, reported, rather than done (§6.7).
 
 The three Raft timings are tunables under RFC 0004 §3.2, each a
 positive integer number of milliseconds, with
@@ -322,6 +326,33 @@ both once read; during a store outage it uses what it kept, and the
 checkpoint comes from the tail replica (§6.7). A querier that has not
 read them yet reports every group's tail unavailable (B17) until the
 store returns.
+
+A compactor that erases (RFC 0047 §3.6) on a replicated store proposes
+the erasure to every group the tenant routes to (§6.7) under its own
+section:
+
+```yaml
+compaction:
+  wal:
+    peers: "${env:OURIOS_COMPACTION_WAL_PEERS}" # the voters: id=host:port,…
+    tls: { ... }   # client mTLS for Erase; RFC 0030's TlsSection leaves
+```
+
+Like the querier, it takes the voting layout (which voters each group
+has, and the routing) from `wal/replicated/cluster.json`, which records
+voter ids, not addresses; `peers` gives the addresses, in the
+receiver's `peers` format, and may list more than the layout's voters.
+It calls `Erase` on a group's voters and follows the leader hint a
+non-leader answers with; a voter `peers` does not name is skipped, as
+an unanswered one is. `tls` holds the client certificate, whose
+identity a voter checks against its `erase_clients`, and the CA it
+verifies the voters against. Every leaf is `${env:VAR}`-substitutable,
+with bare env under `OURIOS_COMPACTION_WAL_*`; `peers` may change at
+any time and `tls` is credentials. A
+compactor without `compaction.wal` still compacts a replicated store,
+but leaves every erasure request on it pending with an error naming
+the missing section: the rewrite alone does not stop a tail replica
+serving the rows (§6.7), so it is never reported done.
 
 A querier without `querier.tail` reads no tail. One whose store holds a
 replicated layout then refuses to start, naming the missing section,
@@ -1002,6 +1033,12 @@ the mass-failover time and vote-log batching as tuning signals.
 >   named in `parquet_unavailable`; no tail replica serves them (a
 >   pre-request row a flusher publishes after the confirming pass is
 >   RFC 0009 D3's residual, pinned by RFC0009.22, not this scenario)
+> - **And** a matching row acknowledged after the sweep's first erasure
+>   entry, in a file whose published entry stays paused through the
+>   rewrite, is not served once the sweep's second entry commits; and an
+>   `Erase` call delayed until the erasure has completed is refused
+>   `not_pending` with nothing appended, so the conversation's rows
+>   acknowledged afterwards are served
 
 > **Scenario RFC0065.29 — a log entry a replica cannot read stops it (B11)**
 > - **Given** a group WAL holding a flusher assignment, then a control
@@ -1223,6 +1260,34 @@ the mass-failover time and vote-log batching as tuning signals.
 >   section once the layout appears
 > - **And** a layout or formation read the store denies fails the query,
 >   rather than being read as no layout
+
+> **Scenario RFC0065.36 — a published row is served from the store only (B14, B16)**
+> - **Given** a group whose flusher has published a file holding some of
+>   a tenant's rows above the checkpoint
+> - **When** the file's published entry applies on a tail replica and the
+>   tenant is queried before a checkpoint passes it
+> - **Then** a read at or above the entry gets none of the rows the
+>   entry names and the file's key in its `Tail` answer, and the query
+>   returns each of those rows once, read from the file; a file named
+>   by several published entries leaves the tail as each applies, its
+>   key named from the first; a `TailScan` continuing a read point below
+>   the entry still gets the rows; and once a checkpoint at or above the
+>   entry's highest `seq` applies, the replica names the key no more
+> - **And** a published entry proposed by a replica that is not the
+>   flusher, or naming a position at or below the last checkpoint, or
+>   with runs out of order or overlapping, is refused with nothing
+>   appended
+
+> **Scenario RFC0065.37 — only an erase client can erase (B12)**
+> - **Given** a group whose voters list one compactor identity in
+>   `erase_clients`, and a group whose voters list none
+> - **When** `Erase` is called with a well-formed entry by the listed
+>   identity, by an unlisted one, by a replica's own certificate and by
+>   a querier's, and the listed identity calls `Tail`
+> - **Then** only the listed identity's call appends an entry; every
+>   other call, and every call to the group with an empty
+>   `erase_clients`, gets `PERMISSION_DENIED` with nothing appended, and
+>   the listed identity's `Tail` call is denied too
 
 ## 6. Proposed design
 
@@ -1671,11 +1736,12 @@ Each group has one object, `<bucket>/wal/replicated/groups/<g>/state.json`:
   | `0x02` | Checkpoint | 33 bytes, below |
   | `0x03` | Id-block reservation | 16 bytes, below |
   | `0x04` | Miner configuration, algorithm 1 | 28 bytes, below |
-  | `0x05` | Published (§6.7) | reserved |
-  | `0x06` | Erasure (§6.7) | reserved |
+  | `0x05` | Published (§6.7) | variable, below |
+  | `0x06` | Erasure (§6.7) | variable, below |
 
-  The bodies of kinds `0x02` to `0x04`, every integer little-endian and
-  every UUID 16 bytes big-endian, as in `0x01`:
+  The bodies of kinds `0x02` to `0x06`, every integer little-endian,
+  every UUID 16 bytes big-endian, as in `0x01`, and every string UTF-8
+  after its byte length:
 
   ```text
   0x02 checkpoint    | proposer: uuid | cut term: u64 | cut index: u64 | highest kind: u8 |
@@ -1684,6 +1750,10 @@ Each group has one object, `<bucket>/wal/replicated/groups/<g>/state.json`:
                      | param_byte_limit: u32 | prefix_depth: u8 | max_node_children: u16 |
                      | max_templates: u32 | max_line_tokens: u16 | upstream_templates: u8 |
                      | upstream_template_byte_limit: u32 | upstream_association_limit: u16 |
+  0x05 published     | proposer: uuid | key length: u16 | key | runs: u32 |
+                     | runs × (seq: u64 | first index: u32 | count: u32) |
+  0x06 erasure       | request: u64 | tenant length: u16 | tenant |
+                     | column length: u32 | column | value length: u16 | value |
   ```
 
   - **Checkpoint.** `proposer` is the replica that proposed it, the cut
@@ -1777,6 +1847,37 @@ Each group has one object, `<bucket>/wal/replicated/groups/<g>/state.json`:
     algorithm applies only once every member reads it. DynSRV updates
     one monitor at the step the update arrives. Here the update is an
     entry, and its log position is that step on every replica.
+  - **Published.** `proposer` is the flusher that wrote the file, `key`
+    the file's object key (1 to 1024 bytes, the store's key limit), and
+    the runs the exact ingest positions of this group the file holds
+    (§6.6): each run is `count` consecutive records, `count` at least
+    1, of the entry at log index `seq` starting at `first index`, and
+    the runs, at least one, are in ascending position order and do
+    not overlap. The
+    positions are exact, never a covering range: a replica stops
+    serving every row an applied published entry names (§6.7), so a
+    position the file does not hold would be served by neither the tail
+    nor the store. A file whose runs do not fit one entry is named by
+    several published entries with the same key, each naming some of
+    its runs; a row leaves the tail when the entry naming it applies.
+    An entry fits when its whole WAL record, tag, log id and kind byte
+    included, is within the WAL frame cap (RFC 0008 §6.2.2) and its
+    `Propose` request within the peer protocol's message bound (§6.8),
+    the smaller of the two deciding.
+  - **Erasure.** One RFC 0047 §3.6 erasure: `request`, the request
+    marker's write time in the store (Unix nanoseconds, the
+    `requested_at` the compactor measures settling from), which names
+    the request; the tenant; the promoted column the compactor matches
+    it on (`attr.<key>` or `resource.<key>`, as
+    `auth.openfga.visibility.objects` names it); and the value. The
+    tenant and column are at least 1 byte and the value may be empty,
+    since an erasure request may name the empty conversation id; their
+    lengths are bounded only by their fields and the WAL frame, so no
+    column name the configuration accepts is refused. A record matches when the
+    column's projection of its attributes, the first value under the
+    key as RFC 0022 §3.1 projects it, equals `value`, the rule the
+    compactor's rewrite applies, so a replica decides it from the entry
+    alone, without the compactor's configuration.
   A reserved kind's body is fixed by the amendment that implements it,
   and kinds are implemented in order: a release reads a kind only if it
   reads every kind below it. A release's highest readable kind,
@@ -2406,12 +2507,22 @@ never count toward an ack (learners, under §4.3's shape).
   searchable (RFC0065.21).
 - **Published rows are served from the store only (erasure).** After
   each file it publishes, the flusher proposes a **published entry**
-  naming the file's key and the positions it holds; the leader accepts
-  it only from the current flusher, as for checkpoint entries. A tail
-  replica that applies it stops serving those rows and keeps only the
-  key, which it returns to `Tail` callers (step 3) until the checkpoint
-  passes it. So once a row is in the object store, the store is its only
-  source (`AGENTS.md` §3.6), and an erasure (RFC 0047 §3.6, RFC 0009)
+  naming the file's key and the positions it holds (kind `0x05`,
+  §6.5), through `Propose` once the file's write has succeeded; the
+  leader accepts it only from the current flusher, as for checkpoint
+  entries. A tail replica that applies it stops serving those rows to
+  every read whose read point is at or above the entry's own log
+  index, and names the key, with the highest `seq` the entry names, in
+  those reads' `Tail` answers (step 3) until a checkpoint whose cut is
+  at or above that `seq` applies; the querier then lists the file
+  again, so the rows are read from the store. A read whose read point
+  is below the entry, a `TailScan` continuing a `Tail` answered before
+  the entry applied among them, still gets the rows and no key: its
+  listing may predate the file, and the rows are kept until the
+  checkpoint anyway, so nothing a query was promised at its read point
+  is taken from it midway. So once a row is in the object
+  store, the store is its only source (`AGENTS.md` §3.6), and an
+  erasure (RFC 0047 §3.6, RFC 0009)
   that rewrites a published file is never undone by a cached copy.
 - **Erasure goes through the log.** A flusher can pause after writing a
   file and before its published entry commits, and an erasure can
@@ -2423,7 +2534,42 @@ never count toward an ack (learners, under §4.3's shape).
   cannot commit stays incomplete and is retried, it is never reported
   done. A replica that has applied the entry serves none of the
   matching rows below its position, and a flusher that has applied it
-  writes none of them to a file it publishes afterwards. So a cached
+  writes none of them to a file it publishes afterwards. Mining is
+  unchanged, so the rows are still mined; only serving and writing
+  skip them. A request is identified by its tenant, column, value and
+  `request` together, never by `request` alone, since two markers can
+  share a write time; a replica keeps, per request, the latest applied
+  entry's position as that request's cutoff, until a checkpoint whose cut is
+  at or above it applies, since every row below that cut is in the
+  store and served from it alone; a replica restored from a checkpoint
+  below an entry applies the entry again as it replays the log.
+  **Two entries per sweep.** A sweep that works on a pending request
+  proposes an erasure entry with `Erase` (§6.8) to the leader of every
+  group the tenant routes to before its rewrite, and again after the
+  rewrite, each answered once the entry commits; the rows phase is
+  done only when the rewrite completed and every group has confirmed
+  the second. The first keeps the tail from serving a row the rewrite
+  is about to remove. The second closes what the first cannot: a
+  matching row acknowledged after the first entry and flushed to a
+  file whose published entry is still paused when the rewrite removes
+  it from that file would otherwise stay in the tail with nothing to
+  serve it in the store. **Residual:** a matching row acknowledged
+  between a sweep's first entry and its second has one of two fates,
+  each the same in the tail and the store. If it reached no file before
+  the second entry applies, the flusher never writes it and the tail
+  never serves it: an over-erasure of that conversation bounded by the
+  sweep. If a file published after the rewrite holds it, the store
+  serves it from that file as new data, as RFC 0047 §3.6 treats rows
+  the rewrite did not see, and the tail does not. Each later sweep's entries move the cutoff
+  as its rewrite reruns, so a retry needs no deduplication. **No entry
+  after completion.** The leader appends an erasure entry only while
+  the request's marker is in its rows phase with the entry's `request`
+  as its write time (§6.8), and the compactor moves the marker on only
+  after every group confirmed the second entry, so an `Erase` call
+  delayed past completion is refused rather than hiding the
+  conversation's new rows; only a call already past that check when
+  the marker moved can still append, moving the cutoff by at most its
+  own handling. So a cached
   tail copy never outlives an erasure: the case of a paused publication
   whose file the erasure has already rewritten is closed. Committing
   the entry does not prove that every flusher has applied it, though:
@@ -2552,8 +2698,8 @@ never count toward an ack (learners, under §4.3's shape).
   accept directly is never refused for the tenant prefix.
 - `Propose` carries what only a group's flusher sends its leader: a
   report of its id allocator, and optionally a control entry for the
-  leader to append, today a checkpoint (`0x02`); §6.7's published entry
-  (kind `0x05`) takes the same path once its amendment fixes its body.
+  leader to append: a checkpoint (`0x02`) or §6.7's published entry
+  (`0x05`).
   One call does both because both are accepted only from the flusher
   in force and refused alike. Heartbeat answers do not carry the
   report: they are `openraft`'s append responses, which its
@@ -2585,8 +2731,10 @@ never count toward an ack (learners, under §4.3's shape).
   2. that it leads the group, else `UNAVAILABLE`, `not_leader`, with its
      leader hint in `ourios-leader` as `Forward` gives it;
   3. that `proposer` is 16 bytes and `entry`, if present, is kind
-     `0x02` with a 33-byte body whose `proposer` is the request's, else
-     `INVALID_ARGUMENT`, `malformed`;
+     `0x02` with a 33-byte body, or kind `0x05` with a body that decodes
+     exactly to the layout of §6.5 with its runs in ascending order,
+     not overlapping and each `count` at least 1, whose `proposer` is
+     the request's, else `INVALID_ARGUMENT`, `malformed`;
   4. that `proposer` is the flusher named by the latest assignment in
      its log, committed or not, or by its snapshot record when its log
      holds none, else `FAILED_PRECONDITION`, `not_flusher`;
@@ -2596,7 +2744,10 @@ never count toward an ack (learners, under §4.3's shape).
      the cut of the last checkpoint it applied and of every checkpoint
      entry its log holds after that, that its highest kind is the
      log's at the cut, and that a miner configuration is in force at
-     the cut, else `FAILED_PRECONDITION`, `stale`.
+     the cut; for a published entry, that every run's `seq` is the log
+     index of a batch entry in its log at or below its commit index and
+     above the cut of the last checkpoint it applied; else
+     `FAILED_PRECONDITION`, `stale`.
 
   The peer certificate admits the caller to the protocol, as for every
   peer call; it shows the caller is a cluster member, not which one,
@@ -2663,6 +2814,52 @@ never count toward an ack (learners, under §4.3's shape).
   checkpoint whose entry is not appended has still published its files
   and written its bundle; the next barrier proposes a later cut, and
   nothing is purged until one applies.
+- `Erase` carries one erasure entry (kind `0x06`, §6.5) from the
+  compactor to a group's leader (§6.7). It names no target replica:
+
+  ```text
+  EraseRequest {
+    version:         uint32    = 1  // the protocol version (B22)
+    group:           uint32    = 2
+    entry:           bytes     = 3  // kind 0x06 and its body
+  }
+  EraseResponse {
+    appended:        WireLogId = 1  // the entry's committed log id
+  }
+  ```
+
+  A refusal is a gRPC status whose `ourios-erase-refused` metadata names
+  it, with nothing appended. The leader checks, in order:
+  1. that it hosts the group, else `NOT_FOUND`, `not_hosted`;
+  2. that it leads the group, else `UNAVAILABLE`, `not_leader`, with its
+     leader hint in `ourios-leader` as `Forward` gives it;
+  3. that `entry` is kind `0x06` with a body that decodes exactly to the
+     layout of §6.5, each string UTF-8 within the lengths it gives
+     and the column starting `attr.` or `resource.`, else
+     `INVALID_ARGUMENT`, `malformed`;
+  4. that the tenant routes to the group (§6.1), else
+     `FAILED_PRECONDITION`, `wrong_group`;
+  5. that the request's marker (RFC 0047 §3.6) is in the store, in its
+     rows phase, with `request` as its write time, else
+     `FAILED_PRECONDITION`, `not_pending`, or `UNAVAILABLE`,
+     `store_unavailable`, when the store cannot be read: an erasure
+     already done appends nothing more;
+  6. that the kind gate (§6.5) admits kind `0x06`, else `UNAVAILABLE`,
+     `kind_unsupported`, which a rolling upgrade answers until every
+     member reads the kind.
+  An accepted entry is appended with `client_write`, and the answer
+  carries its log id once it commits. Each entry's position is its
+  request's new cutoff, and the compactor proposes two per sweep, one
+  before its rewrite and one after (§6.7), so a retry after a lost
+  answer, or after `not_leader` from a leader that may already have
+  committed the entry, only moves the cutoff as the next entry would,
+  and needs no deduplication. The compactor tries the
+  group's voters in the layout's order and follows `not_leader`'s
+  hint; a call that gets no answer, or whose connection fails, moves on
+  to the next voter, as `Forward` does, so one voter down does not hold
+  the erasure back while the others hold the group. Any other refusal,
+  or no confirmation from any voter, fails the erasure for this sweep;
+  it stays pending and is retried on the next.
 - Replication runs over `StreamAppend`, one bidirectional stream per
   `openraft` replication session, so the leader sends appends without
   waiting for the answers to earlier ones (§4.6). Every message on the
@@ -2690,7 +2887,12 @@ never count toward an ack (learners, under §4.3's shape).
   replica returns only that tenant's rows. Trusting the querier for the
   tenant adds no authority: a querier already reads every tenant's
   Parquet with its store credentials, so a `Tail` call gives it nothing
-  the store does not.
+  the store does not. A voter accepts `Erase` only from a client
+  certificate whose identity is listed in `erase_clients`, the
+  compactors' identities; any other caller, a replica or a querier
+  included, gets `PERMISSION_DENIED`. An identity in `erase_clients`
+  may call `Erase` and nothing else, as one in `tail_clients` may call
+  only `Tail` and `TailScan`.
 - The protocol carries a version, and a node rejects a peer with an
   unknown version (B22).
 
@@ -2883,6 +3085,15 @@ from rows.
   the object and `seeded`, and faults that commit a create of the lock
   or the object but lose its reply.
 - RFC0065.17: `deploy/helm/render-tests.sh`.
+- RFC0065.28 and .36: the in-process cluster with a tail learner on
+  the in-memory store, with a failpoint that pauses the flusher between
+  a file's write and its published entry's `Propose`, and checkpoints
+  driven by the test, so a query runs while a published entry is
+  applied and no checkpoint has passed it; .28's outage arm takes the
+  store down with the existing outage switch. .36's refusal arms are
+  `Propose` message tests beside the transport's other refusals.
+- RFC0065.37: peer-protocol tests beside the `Tail` gate's, over
+  loopback mTLS with test certificates for each identity.
 - RFC0065.18, .19: `criterion`-style load runs on the in-process
   cluster (ack latency with and without tail load; tail throughput with
   one and two tail replicas), indicative on the CI runner first.

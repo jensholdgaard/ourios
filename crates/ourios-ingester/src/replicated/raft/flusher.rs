@@ -44,7 +44,7 @@ use ourios_wal::{Control, MinerConfigV1};
 
 use super::host::GroupRaft;
 use super::id_blocks::{self, Ahead, Reports, TopUp};
-use super::learners::{self, Changes, Group, Tail};
+use super::learners::{self, Changes, Group, KindChanges, Tail};
 use super::miner_config;
 use super::snapshot_record::IdBlock;
 use super::telemetry::{FlusherCounts, Meters};
@@ -174,7 +174,7 @@ impl Hold {
 
 /// What the kind gate decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Gate {
+pub(super) enum Gate {
     /// Every member reads the kind.
     Reads,
     Held(Hold),
@@ -221,6 +221,9 @@ pub struct Steward {
     /// The flusher's latest accepted report, which id blocks are topped up
     /// from (§6.8).
     reports: Reports,
+    /// Held while a pass changes the learners, so no new kind is
+    /// appended meanwhile.
+    kinds: KindChanges,
 }
 
 impl Steward {
@@ -235,6 +238,7 @@ impl Steward {
             led: None,
             counts: Meters::global().flusher(),
             reports: Reports::default(),
+            kinds: KindChanges::default(),
         }
     }
 
@@ -243,6 +247,14 @@ impl Steward {
     #[must_use]
     pub fn with_reports(self, reports: Reports) -> Self {
         Self { reports, ..self }
+    }
+
+    /// This steward, changing the learners only while it holds `kinds`,
+    /// which the group's `Propose` target holds while it admits a new
+    /// kind.
+    #[must_use]
+    pub fn with_kind_changes(self, kinds: KindChanges) -> Self {
+        Self { kinds, ..self }
     }
 
     /// This steward, with `miner` as its node's own effective miner
@@ -280,6 +292,7 @@ impl Steward {
             led: None,
             counts,
             reports: Reports::default(),
+            kinds: KindChanges::default(),
         }
     }
 
@@ -294,7 +307,10 @@ impl Steward {
     /// The membership change or the entry the leader could not commit;
     /// the next pass plans again from the log.
     pub async fn pass(&mut self, group: Group<'_>, tail: Tail<'_>) -> Result<Pass, StewardError> {
-        let learners = learners::reconcile(group, tail).await?;
+        let learners = {
+            let _changing = self.kinds.hold().await;
+            learners::reconcile(group, tail).await?
+        };
         let assigned = self.assign(group, tail).await?;
         let configured = self.configure(group, tail).await?;
         let id_block = self.top_up(group, tail).await?;
@@ -550,7 +566,7 @@ fn committed_learners(metrics: &RaftMetrics<RaftTypes>, placed: &[&str]) -> Vec<
 /// the UUID it is a member as, with a kind at or above it, and the term
 /// and membership are unchanged once they have. The leader reads every
 /// kind it appends.
-async fn gate(
+pub(super) async fn gate(
     raft: &GroupRaft,
     metrics: &RaftMetrics<RaftTypes>,
     tail: Tail<'_>,

@@ -14,6 +14,7 @@
 use std::collections::VecDeque;
 
 use ourios_core::audit::{AuditEvent, AuditPayload, TemplateChange};
+use ourios_core::tenant::TenantId;
 use ourios_wal::Published;
 
 use self::published::PublishedFiles;
@@ -152,11 +153,16 @@ impl Kept {
         self.published.record(at, published);
     }
 
-    /// The keys of the files a read at `read` is told to list again: those
-    /// of published entries at or below it that no checkpoint has passed.
+    /// The keys of `tenant`'s files a read at `read` is told to list
+    /// again: those of published entries at or below it that no checkpoint
+    /// has passed.
     #[must_use]
-    pub fn published_keys(&self, read: u64) -> Vec<String> {
-        self.published.keys(read)
+    pub fn published_keys(&self, read: u64, tenant: &TenantId) -> Vec<String> {
+        let prefix = format!(
+            "data/tenant_id={}/",
+            ourios_parquet::partition::percent_encode_tenant(tenant.as_str())
+        );
+        self.published.keys(read, &prefix)
     }
 
     fn drop_through(&mut self, through: u64) {

@@ -68,12 +68,15 @@ impl TailTarget for TailReads {
         let (group, peers, patience) = (self.group(query.group), self.peers.clone(), self.patience);
         Box::pin(async move {
             let tailed = group?;
+            let tenant = TenantId::try_new(query.tenant.clone())
+                .map_err(|e| Refusal::Unavailable(format!("tenant: {e}")))?;
             let read = read_point_of(&tailed, &peers, query.group, patience)
                 .await
                 .map_err(|e| Refusal::Unavailable(e.to_string()))?;
             let (checkpoint, published) = tailed
                 .read_kept(|kept| {
-                    checkpoint_of(kept, query.from).map(|cut| (cut, kept.published_keys(read)))
+                    checkpoint_of(kept, query.from)
+                        .map(|cut| (cut, kept.published_keys(read, &tenant)))
                 })
                 .ok_or_else(stopped)??;
             Ok(TailPoint {

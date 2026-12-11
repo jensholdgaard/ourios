@@ -294,3 +294,107 @@ fn a_version_widened_after_its_creation_was_checkpointed_is_still_defined() {
         "a cut where a kept row uses a replaced version"
     );
 }
+
+/// The exact runs of `rows`' positions, as a published entry names them.
+fn runs_of(rows: &[MinedRow]) -> Vec<ourios_wal::PublishedRun> {
+    let mut runs: Vec<ourios_wal::PublishedRun> = Vec::new();
+    for row in rows {
+        let (seq, index) = (row.position.seq, row.position.index);
+        match runs.last_mut() {
+            Some(run) if run.seq == seq && run.first_index + run.count == index => run.count += 1,
+            _ => runs.push(ourios_wal::PublishedRun {
+                seq,
+                first_index: index,
+                count: 1,
+            }),
+        }
+    }
+    runs
+}
+
+fn published(key: &str, rows: &[MinedRow]) -> ourios_wal::Published {
+    ourios_wal::Published {
+        proposer: [1; 16],
+        key: key.to_owned(),
+        runs: runs_of(rows),
+    }
+}
+
+/// RFC 0065 §6.7: a published entry hides the rows it names from every
+/// read at or above its own log index, and only from those: a read below
+/// it, a scan continuing an earlier read point among them, still gets the
+/// rows and no key.
+#[test]
+fn a_published_entry_hides_its_rows_from_reads_at_or_above_it() {
+    let (mut kept, _, log) = mined(&entries(10), 0);
+    let tenant = acme();
+    let all = selected(&log, &scan(&tenant, 0, 9));
+    let in_file: Vec<MinedRow> = all
+        .iter()
+        .filter(|r| r.position.seq <= 4)
+        .cloned()
+        .collect();
+    assert!(!in_file.is_empty() && in_file.len() < all.len());
+
+    kept.publish(7, &published("data/tenant_id=acme/f.parquet", &in_file));
+
+    let after: Vec<MinedRow> = all.iter().filter(|r| r.position.seq > 4).cloned().collect();
+    assert_eq!(kept.page(&scan(&tenant, 0, 9), usize::MAX).rows, after);
+    assert_eq!(
+        kept.published_keys(9, &tenant),
+        ["data/tenant_id=acme/f.parquet"]
+    );
+    assert_eq!(
+        kept.page(&scan(&tenant, 0, 6), usize::MAX).rows,
+        selected(&log, &scan(&tenant, 0, 6))
+    );
+    assert!(kept.published_keys(6, &tenant).is_empty());
+}
+
+/// A checkpoint retires a published entry once its cut reaches the
+/// highest `seq` the entry names, and not before.
+#[test]
+fn a_checkpoint_retires_a_published_entry_it_passes() {
+    let (mut kept, _, log) = mined(&entries(10), 0);
+    let tenant = acme();
+    let in_file: Vec<MinedRow> = selected(&log, &scan(&tenant, 0, 9))
+        .into_iter()
+        .filter(|r| r.position.seq <= 4)
+        .collect();
+    let highest = in_file.iter().map(|r| r.position.seq).max().expect("rows");
+    kept.publish(7, &published("data/tenant_id=acme/f.parquet", &in_file));
+
+    kept.checkpoint(highest - 1);
+    assert_eq!(
+        kept.published_keys(9, &tenant),
+        ["data/tenant_id=acme/f.parquet"],
+        "not yet passed"
+    );
+    kept.checkpoint(highest);
+    assert!(kept.published_keys(9, &tenant).is_empty(), "retired");
+}
+
+/// A `Tail` answer names only the asking tenant's files: groups are
+/// shared, and another tenant's key, even one whose name extends this
+/// tenant's, is not its to list (`AGENTS.md` §3.7).
+#[test]
+fn published_keys_are_the_asking_tenants_only() {
+    let (mut kept, _, log) = mined(&entries(10), 0);
+    let rows = selected(&log, &scan(&acme(), 0, 9));
+    for (at, key) in [
+        (6, "data/tenant_id=acme/year=2026/a.parquet"),
+        (7, "data/tenant_id=acme2/year=2026/b.parquet"),
+        (8, "data/tenant_id=globex/year=2026/c.parquet"),
+    ] {
+        kept.publish(at, &published(key, &rows[..1]));
+    }
+
+    assert_eq!(
+        kept.published_keys(9, &acme()),
+        ["data/tenant_id=acme/year=2026/a.parquet"]
+    );
+    assert_eq!(
+        kept.published_keys(9, &TenantId::new("globex")),
+        ["data/tenant_id=globex/year=2026/c.parquet"]
+    );
+}

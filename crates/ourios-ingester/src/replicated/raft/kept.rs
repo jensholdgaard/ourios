@@ -14,6 +14,9 @@
 use std::collections::VecDeque;
 
 use ourios_core::audit::{AuditEvent, AuditPayload, TemplateChange};
+use ourios_wal::Published;
+
+use self::published::PublishedFiles;
 
 use super::mining::{Mined, MinedRow};
 use crate::record_sink::estimate_bytes;
@@ -65,6 +68,7 @@ pub struct Kept {
     /// at or below it are in the store though no cut may have passed them.
     replayed: u64,
     dropped: Dropped,
+    published: PublishedFiles,
 }
 
 impl Default for Kept {
@@ -86,6 +90,7 @@ impl Kept {
             cut: 0,
             replayed: 0,
             dropped: Dropped::default(),
+            published: PublishedFiles::default(),
         }
     }
 
@@ -118,6 +123,7 @@ impl Kept {
     pub fn checkpoint(&mut self, cut: u64) {
         self.cut = self.cut.max(cut);
         self.drop_through(cut);
+        self.published.retire(cut);
     }
 
     /// Drop everything at or below `through`, which a replay has published,
@@ -138,6 +144,19 @@ impl Kept {
     #[must_use]
     pub fn cut(&self) -> u64 {
         self.cut
+    }
+
+    /// Record the published entry applied at log index `at` (RFC 0065
+    /// §6.7): a read at or above `at` is served none of the rows it names.
+    pub fn publish(&mut self, at: u64, published: &Published) {
+        self.published.record(at, published);
+    }
+
+    /// The keys of the files a read at `read` is told to list again: those
+    /// of published entries at or below it that no checkpoint has passed.
+    #[must_use]
+    pub fn published_keys(&self, read: u64) -> Vec<String> {
+        self.published.keys(read)
     }
 
     fn drop_through(&mut self, through: u64) {
@@ -239,6 +258,7 @@ fn audit_bytes(event: &AuditEvent) -> usize {
 }
 
 mod page;
+mod published;
 
 pub use page::{Definitions, RowPage, RowScan, TemplateKey};
 

@@ -81,7 +81,11 @@ impl Kept {
             .rows
             .range(start..)
             .take_while(|row| row.position.seq <= scan.read)
-            .filter(|row| scan.selects(row));
+            .filter(|row| scan.selects(row))
+            .filter(|row| {
+                let at = (row.position.seq, row.position.index);
+                !self.published.hides(at, scan.read)
+            });
         for row in selected {
             let size = estimate_bytes(&row.record);
             if !rows.is_empty() && bytes.saturating_add(size) > budget {

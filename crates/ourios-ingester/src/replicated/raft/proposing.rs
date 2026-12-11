@@ -17,7 +17,7 @@ use super::log_store::GroupLogReader;
 use super::mining::Captured;
 use super::proposer::{Delivered, Proposer};
 use super::state_machine::GroupSm;
-use super::transport::propose::{ProposedCheckpoint, Report};
+use super::transport::propose::{ProposedCheckpoint, ProposedEntry, Report};
 use super::types::NodeId;
 
 /// How one group's flusher proposes.
@@ -132,7 +132,10 @@ impl Proposing {
             proposer: self.replica,
             mined: Some(cut),
             unstarted,
-            checkpoint: Some(ProposedCheckpoint { cut, highest_kind }),
+            entry: Some(ProposedEntry::Checkpoint(ProposedCheckpoint {
+                cut,
+                highest_kind,
+            })),
         })
     }
 

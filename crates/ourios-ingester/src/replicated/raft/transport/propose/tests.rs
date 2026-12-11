@@ -9,8 +9,8 @@ use tonic::{Code, Status};
 use uuid::Uuid;
 
 use super::{
-    Outcome, ProposeRequest, ProposeTarget, Proposed, ProposedCheckpoint, Proposing, Refusal,
-    Report, classify, log_id, parse, refusal, serve,
+    Outcome, ProposeRequest, ProposeTarget, Proposed, ProposedCheckpoint, ProposedEntry, Proposing,
+    Refusal, Report, classify, log_id, parse, refusal, serve,
 };
 use crate::replicated::raft::cluster::{bind, serve as serve_on};
 use crate::replicated::raft::state_machine::GroupSm;
@@ -27,10 +27,22 @@ fn report() -> Report {
         proposer: flusher(),
         mined: Some(log_id(3, 250)),
         unstarted: 2,
-        checkpoint: Some(ProposedCheckpoint {
+        entry: Some(ProposedEntry::Checkpoint(ProposedCheckpoint {
             cut: log_id(3, 200),
             highest_kind: 4,
-        }),
+        })),
+    }
+}
+
+fn published_by(proposer: NodeId) -> ourios_wal::Published {
+    ourios_wal::Published {
+        proposer: *proposer.uuid().as_bytes(),
+        key: "data/tenant_id=acme/f.parquet".to_owned(),
+        runs: vec![ourios_wal::PublishedRun {
+            seq: 240,
+            first_index: 0,
+            count: 3,
+        }],
     }
 }
 
@@ -43,19 +55,26 @@ fn a_report_reads_back_from_its_request() {
     assert_eq!(parse(&request), Ok(report()));
     let bare = Report {
         mined: None,
-        checkpoint: None,
+        entry: None,
         ..report()
     };
     let request = bare.request(9);
     assert_eq!(request.entry, None);
     assert_eq!(request.mined, None);
     assert_eq!(parse(&request), Ok(bare));
+    let published = Report {
+        entry: Some(ProposedEntry::Published(published_by(flusher()))),
+        ..report()
+    };
+    let request = published.request(9);
+    assert_eq!(request.entry.as_deref().map(|e| e[0]), Some(0x05));
+    assert_eq!(parse(&request), Ok(published));
 }
 
 /// RFC 0065 §6.8 check 3: the proposer is 16 bytes, and an entry is a
-/// checkpoint whose proposer is the request's.
+/// checkpoint or a published entry whose proposer is the request's.
 #[test]
-fn a_request_is_malformed_unless_it_carries_a_checkpoint_of_its_proposer() {
+fn a_request_is_malformed_unless_its_entry_is_its_proposers() {
     let request = report().request(9);
     let other = Control::Checkpoint {
         proposer: [9; 16],
@@ -84,6 +103,12 @@ fn a_request_is_malformed_unless_it_carries_a_checkpoint_of_its_proposer() {
         },
         ProposeRequest {
             entry: Some(vec![0x02, 1, 2]),
+            ..request.clone()
+        },
+        ProposeRequest {
+            entry: Some(
+                Control::Published(published_by(NodeId::from(Uuid::from_u128(9)))).to_bytes(),
+            ),
             ..request.clone()
         },
     ] {

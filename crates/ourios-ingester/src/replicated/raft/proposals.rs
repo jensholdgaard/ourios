@@ -8,9 +8,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use openraft::EntryPayload;
 use openraft::async_runtime::WatchReceiver as _;
 use openraft::errors::{ClientWriteError, RaftError};
-use ourios_wal::Control;
+use ourios_wal::{Control, Published};
 
 use super::codec::{raft_id, wal_id};
 use super::controls::HeldControls;
@@ -22,7 +23,7 @@ use super::mining::GroupLogRead;
 use super::snapshot_record::GroupSnapshot;
 use super::state_machine::GroupSm;
 use super::transport::propose::{ProposeTarget, Proposed, Refusal};
-use super::transport::propose::{ProposedCheckpoint, Report};
+use super::transport::propose::{ProposedCheckpoint, ProposedEntry, Report};
 use super::types::{GroupEntry, LogId};
 
 /// A node's groups, as `Propose` reaches them.
@@ -128,17 +129,20 @@ impl Hosted {
         Ok(appended)
     }
 
-    /// Append `report`'s checkpoint, if it carries one; its committed log
-    /// id.
+    /// Append `report`'s entry, if it carries one; its committed log id.
     async fn append(&self, report: &Report) -> Result<Option<LogId>, Refusal> {
-        let Some(ProposedCheckpoint { cut, highest_kind }) = report.checkpoint else {
-            return Ok(None);
+        let control = match &report.entry {
+            None => return Ok(None),
+            Some(ProposedEntry::Checkpoint(ProposedCheckpoint { cut, highest_kind })) => {
+                Control::Checkpoint {
+                    proposer: *report.proposer.uuid().as_bytes(),
+                    cut: wal_id(cut),
+                    highest_kind: *highest_kind,
+                }
+            }
+            Some(ProposedEntry::Published(published)) => Control::Published(published.clone()),
         };
-        let entry = GroupEntry::Control(Control::Checkpoint {
-            proposer: *report.proposer.uuid().as_bytes(),
-            cut: wal_id(&cut),
-            highest_kind,
-        });
+        let entry = GroupEntry::Control(control);
         match self.raft.client_write(entry).await {
             Ok(written) => Ok(Some(written.log_id)),
             Err(RaftError::APIError(ClientWriteError::ForwardToLeader(forward))) => {
@@ -198,7 +202,8 @@ pub(super) struct View<'a> {
 /// its checkpoint, if any, cuts at an entry of the log at or below the
 /// commit index, above the last applied cut and every cut the log
 /// proposes after it, with the log's highest kind there and a miner
-/// configuration in force there. Why it is stale, otherwise.
+/// configuration in force there; a published entry's runs must each name
+/// a committed batch entry above that cut. Why it is stale, otherwise.
 pub(super) fn stale(report: &Report, view: &View<'_>) -> Result<(), String> {
     let last_cut = view
         .applied
@@ -208,10 +213,42 @@ pub(super) fn stale(report: &Report, view: &View<'_>) -> Result<(), String> {
         Some(mined) if Some(mined) < last_cut => {
             Err(format!("its miner followed {mined}, below the last cut"))
         }
-        Some(_) => report
-            .checkpoint
-            .map_or(Ok(()), |checkpoint| stale_cut(checkpoint, last_cut, view)),
+        Some(_) => match &report.entry {
+            None => Ok(()),
+            Some(ProposedEntry::Checkpoint(checkpoint)) => stale_cut(*checkpoint, last_cut, view),
+            Some(ProposedEntry::Published(published)) => stale_runs(published, last_cut, view),
+        },
     }
+}
+
+/// Check 5's published arm: every run's `seq` is the log index of a batch
+/// entry of the log at or below the commit index, above `last_cut`.
+fn stale_runs(
+    published: &Published,
+    last_cut: Option<LogId>,
+    view: &View<'_>,
+) -> Result<(), String> {
+    let above = last_cut.map_or(0, |cut| cut.index);
+    match published
+        .runs
+        .iter()
+        .find(|run| !(run.seq > above && is_committed_batch(view, run.seq)))
+    {
+        Some(run) => Err(format!(
+            "seq {} is no committed batch entry above the last cut",
+            run.seq
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Whether the entry at `index` is a batch at or below the commit index.
+fn is_committed_batch(view: &View<'_>, index: u64) -> bool {
+    let committed = view.committed.is_some_and(|c| index <= c.index);
+    committed
+        && view.log.entry(index).is_some_and(|entry| {
+            matches!(entry.payload, EntryPayload::Normal(GroupEntry::Batch(_)))
+        })
 }
 
 /// Check 5's checkpoint arm, `last_cut` being the last applied one.

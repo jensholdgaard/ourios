@@ -12,7 +12,7 @@ use super::{Delivered, Proposer};
 use crate::replicated::raft::cluster::{Serving, bind, serve};
 use crate::replicated::raft::state_machine::GroupSm;
 use crate::replicated::raft::transport::propose::{
-    ProposeTarget, Proposed, ProposedCheckpoint, Refusal, Report,
+    ProposeTarget, Proposed, ProposedCheckpoint, ProposedEntry, Refusal, Report,
 };
 use crate::replicated::raft::transport::{Peers, ReplicationServer};
 use crate::replicated::raft::types::{LogId, NodeId};
@@ -33,10 +33,10 @@ fn report() -> Report {
         proposer: NodeId::from(Uuid::from_u128(7)),
         mined: Some(id(20)),
         unstarted: 1,
-        checkpoint: Some(ProposedCheckpoint {
+        entry: Some(ProposedEntry::Checkpoint(ProposedCheckpoint {
             cut: id(18),
             highest_kind: 4,
-        }),
+        })),
     }
 }
 

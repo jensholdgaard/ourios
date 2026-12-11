@@ -14,7 +14,7 @@ use super::super::super::mining::GroupLogRead as _;
 use super::super::super::mining::tests::{batch_at, block, corpus, time};
 use super::super::super::proposals::Proposals;
 use super::super::super::telemetry::Meters;
-use super::super::super::transport::propose::{Outcome, ProposedCheckpoint, Report};
+use super::super::super::transport::propose::{Outcome, ProposedCheckpoint, ProposedEntry, Report};
 use super::super::super::types::{GroupEntry, LogId, NodeId};
 use super::super::Shape;
 use super::mining::{commit_all, with_learners};
@@ -67,10 +67,10 @@ fn report(proposer: NodeId, cut: LogId) -> Report {
         proposer,
         mined: Some(cut),
         unstarted: 0,
-        checkpoint: Some(ProposedCheckpoint {
+        entry: Some(ProposedEntry::Checkpoint(ProposedCheckpoint {
             cut,
             highest_kind: HIGHEST_KIND,
-        }),
+        })),
     }
 }
 
@@ -115,6 +115,61 @@ async fn the_leader_appends_the_named_flushers_checkpoint() {
     applied_everywhere(&cluster, cut).await;
     let again = propose(&cluster, leader, &flusher).await;
     assert!(matches!(again, Outcome::Stale(_)), "{again:?}");
+    cluster.shutdown().await;
+}
+
+/// RFC 0065 §6.7, §6.8: the leader appends the named flusher's published
+/// entry, naming committed batches, and every replica's log holds it at
+/// the answered index; one naming an entry that is no batch is `stale`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_leader_appends_the_named_flushers_published_entry() {
+    let (cluster, leader, cut) = proposing().await;
+    let published = |seq| ourios_wal::Published {
+        proposer: *cluster.id(3).uuid().as_bytes(),
+        key: "data/tenant_id=acme/f.parquet".to_owned(),
+        runs: vec![ourios_wal::PublishedRun {
+            seq,
+            first_index: 0,
+            count: 5,
+        }],
+    };
+    let flusher = Report {
+        entry: Some(ProposedEntry::Published(published(cut.index))),
+        ..report(cluster.id(3), cut)
+    };
+
+    let outcome = propose(&cluster, leader, &flusher).await;
+
+    let Outcome::Accepted {
+        appended: Some(appended),
+    } = outcome
+    else {
+        panic!("accepted with an entry, not {outcome:?}");
+    };
+    for i in 0..5 {
+        let log = cluster.node(i).host.log(GROUP).expect("hosted");
+        let held = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(entry) = log.entry(appended.index) {
+                    break entry;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("replicated");
+        let expected = GroupEntry::Control(Control::Published(published(cut.index)));
+        assert!(
+            matches!(held.payload, openraft::EntryPayload::Normal(ref e) if *e == expected),
+            "node {i}"
+        );
+    }
+    let not_a_batch = Report {
+        entry: Some(ProposedEntry::Published(published(cut.index - 4))),
+        ..report(cluster.id(3), cut)
+    };
+    let refused = propose(&cluster, leader, &not_a_batch).await;
+    assert!(matches!(refused, Outcome::Stale(_)), "{refused:?}");
     cluster.shutdown().await;
 }
 
@@ -220,7 +275,7 @@ async fn a_queued_proposal_is_refused_once_its_leader_is_replaced() {
         }
     };
     let report_only = Report {
-        checkpoint: None,
+        entry: None,
         ..report(cluster.id(3), cut)
     };
 
@@ -266,7 +321,7 @@ async fn a_queued_proposal_is_refused_once_a_caught_up_follower_takes_over() {
         .expect("replaced");
     };
     let report_only = Report {
-        checkpoint: None,
+        entry: None,
         ..report(cluster.id(3), cut)
     };
 
@@ -337,7 +392,7 @@ async fn a_queued_proposal_is_refused_once_the_leader_hands_over() {
         .expect("replaced");
     };
     let report_only = Report {
-        checkpoint: None,
+        entry: None,
         ..report(cluster.id(3), cut)
     };
 
@@ -356,7 +411,7 @@ async fn the_leader_keeps_the_report_it_accepts_for_the_top_up() {
     let reports = targets[leader].reports(GROUP).expect("hosted");
     let accepted = Report {
         unstarted: 1,
-        checkpoint: None,
+        entry: None,
         ..report(cluster.id(3), cut)
     };
 

@@ -1,6 +1,7 @@
 //! `Propose` (RFC 0065 §6.8): what only a group's flusher sends its
 //! leader, a report of its id allocator and, optionally, a control entry
-//! for the leader to append, today a checkpoint (`0x02`).
+//! for the leader to append: a checkpoint (`0x02`) or a published entry
+//! (`0x05`).
 //!
 //! A refusal names itself in the `ourios-propose-refused` metadata of its
 //! status and proves nothing was appended. Any other status, the call's
@@ -12,7 +13,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use ourios_wal::Control;
+use ourios_wal::{Control, Published};
 use tonic::codegen::http::uri::PathAndQuery;
 use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
@@ -67,27 +68,36 @@ pub struct ProposedCheckpoint {
     pub highest_kind: u8,
 }
 
+/// The control entry a flusher proposes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProposedEntry {
+    Checkpoint(ProposedCheckpoint),
+    /// A published entry (RFC 0065 §6.7); its `proposer` is the report's.
+    Published(Published),
+}
+
 /// A well-formed request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub proposer: NodeId,
     pub mined: Option<LogId>,
     pub unstarted: u32,
-    pub checkpoint: Option<ProposedCheckpoint>,
+    pub entry: Option<ProposedEntry>,
 }
 
 impl Report {
-    /// The request as sent: `checkpoint`, if any, carries `proposer`.
+    /// The request as sent: a checkpoint, if any, carries `proposer`.
     #[must_use]
     pub fn request(&self, group: u32) -> ProposeRequest {
         let proposer = *self.proposer.uuid().as_bytes();
-        let entry = self.checkpoint.map(|checkpoint| {
-            Control::Checkpoint {
+        let entry = self.entry.as_ref().map(|entry| match entry {
+            ProposedEntry::Checkpoint(checkpoint) => Control::Checkpoint {
                 proposer,
                 cut: wal_id(&checkpoint.cut),
                 highest_kind: checkpoint.highest_kind,
             }
-            .to_bytes()
+            .to_bytes(),
+            ProposedEntry::Published(published) => Control::Published(published.clone()).to_bytes(),
         });
         ProposeRequest {
             version: VERSION,
@@ -160,32 +170,43 @@ pub(super) async fn serve(
 }
 
 /// The report `request` carries, or why it is malformed: a proposer that
-/// is not 16 bytes, or an entry that is not a checkpoint carrying it.
+/// is not 16 bytes, or an entry that is not a checkpoint or a published
+/// entry carrying it.
 fn parse(request: &ProposeRequest) -> Result<Report, String> {
     let proposer = <[u8; 16]>::try_from(request.proposer.as_slice())
         .map_err(|_| format!("a proposer of {} bytes, not 16", request.proposer.len()))?;
-    let checkpoint = match request.entry.as_deref().map(Control::from_bytes) {
+    let entry = match request.entry.as_deref().map(Control::from_bytes) {
         None => None,
-        Some(Ok(Control::Checkpoint {
-            proposer: named,
-            cut,
-            highest_kind,
-        })) if named == proposer => Some(ProposedCheckpoint {
-            cut: raft_id(cut),
-            highest_kind,
-        }),
-        Some(Ok(Control::Checkpoint { .. })) => {
-            return Err("a checkpoint naming another proposer".to_owned());
-        }
-        Some(Ok(other)) => return Err(format!("a control entry of kind {:#04x}", other.kind())),
+        Some(Ok(control)) => Some(proposed(control, proposer)?),
         Some(Err(e)) => return Err(format!("an entry that does not decode: {e}")),
     };
     Ok(Report {
         proposer: NodeId::from(Uuid::from_bytes(proposer)),
         mined: request.mined.map(LogId::from),
         unstarted: request.unstarted,
-        checkpoint,
+        entry,
     })
+}
+
+/// `control` as an entry `proposer` may propose, or why it is not one.
+fn proposed(control: Control, proposer: [u8; 16]) -> Result<ProposedEntry, String> {
+    match control {
+        Control::Checkpoint {
+            proposer: named,
+            cut,
+            highest_kind,
+        } if named == proposer => Ok(ProposedEntry::Checkpoint(ProposedCheckpoint {
+            cut: raft_id(cut),
+            highest_kind,
+        })),
+        Control::Published(published) if published.proposer == proposer => {
+            Ok(ProposedEntry::Published(published))
+        }
+        Control::Checkpoint { .. } | Control::Published(_) => {
+            Err("an entry naming another proposer".to_owned())
+        }
+        other => Err(format!("a control entry of kind {:#04x}", other.kind())),
+    }
 }
 
 fn refused(mut status: Status, why: &'static str) -> Status {

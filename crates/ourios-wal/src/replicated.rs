@@ -352,9 +352,15 @@ impl Control {
         Self::read(bytes)
     }
 
-    /// Refuses an id block outside the id domain, and a published or
-    /// erasure body its kind's rules refuse.
+    /// Refuses a kind this build does not read, an id block outside the
+    /// id domain, and a published or erasure body its kind's rules refuse.
+    /// Encoding goes through it, so no record is written that this build's
+    /// decoder would refuse, which would stop the group reopening.
     fn check(&self) -> Result<(), ReplicatedRecordError> {
+        let found = self.kind();
+        if found > Self::HIGHEST_KIND {
+            return Err(ReplicatedRecordError::UnknownControlKind { found });
+        }
         match self {
             &Self::IdBlock { after, through } if after >= through || through > MAX_TEMPLATE_ID => {
                 Err(ReplicatedRecordError::InvalidIdBlock { after, through })

@@ -174,3 +174,26 @@ fn a_build_below_their_kinds_reads_neither_as_known() {
         ));
     }
 }
+
+/// Nor does it write them: a record this build could not read back would
+/// stop its group reopening.
+#[test]
+fn a_build_below_their_kinds_encodes_neither() {
+    use super::super::{EntryBody, RaftLogId, ReplicatedRecord};
+
+    let entries = [
+        Control::Published(published(vec![run(1, 0, 1)])),
+        Control::Erasure(erasure("attr.c", "v")),
+    ];
+    for entry in entries {
+        let found = entry.kind();
+        let record = ReplicatedRecord::Entry {
+            log_id: RaftLogId { term: 1, index: 1 },
+            body: EntryBody::Control(entry),
+        };
+        assert!(matches!(
+            record.encode(),
+            Err(ReplicatedRecordError::UnknownControlKind { found: f }) if f == found
+        ));
+    }
+}

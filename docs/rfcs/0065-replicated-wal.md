@@ -2754,8 +2754,11 @@ never count toward an ack (learners, under §4.3's shape).
      `kind_unsupported`, which a rolling upgrade answers until every
      member reads the kind; the flusher proposes the entry again
      later, and its rows stay in the tail until then. A gate round
-     waits on the members, so the leader checks 2 and 5 again after
-     it, as they stand once it ends.
+     waits on the members, during which a flusher reassignment can
+     commit, so the leader checks 2, 4 and 5 again after it, as they
+     stand once it ends. Since the two changes never overlap (§6.5),
+     no membership change starts from the gate round until the entry
+     commits.
 
   The peer certificate admits the caller to the protocol, as for every
   peer call; it shows the caller is a cluster member, not which one,

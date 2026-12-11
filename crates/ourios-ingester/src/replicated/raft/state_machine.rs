@@ -1215,18 +1215,17 @@ mod tests {
             .collect()
     }
 
-    fn published_by(index: u64, replica: u64) -> EntryResponder<RaftTypes> {
+    fn published_by(proposer: NodeId) -> EntryPayload<GroupEntry, Membership> {
         let published = ourios_wal::Published {
-            proposer: *NodeId::from(replica).uuid().as_bytes(),
-            key: format!("data/tenant_id=acme/{replica}.parquet"),
+            proposer: *proposer.uuid().as_bytes(),
+            key: format!("data/tenant_id=acme/{proposer}.parquet"),
             runs: vec![ourios_wal::PublishedRun {
                 seq: 1,
                 first_index: 0,
                 count: 1,
             }],
         };
-        let control = GroupEntry::Control(Control::Published(published));
-        entry(index, EntryPayload::Normal(control))
+        EntryPayload::Normal(GroupEntry::Control(Control::Published(published)))
     }
 
     /// RFC 0065 §6.7: only the flusher in force publishes. Its published
@@ -1238,7 +1237,15 @@ mod tests {
         let (mut sm, mut received) = mining(dir.path(), 16);
         apply(&mut sm, vec![assign(1, 7)]).await;
 
-        apply(&mut sm, vec![published_by(2, 8), published_by(3, 7)]).await;
+        let (other, flusher) = (NodeId::from(8), NodeId::from(7));
+        apply(
+            &mut sm,
+            vec![
+                entry(2, published_by(other)),
+                entry(3, published_by(flusher)),
+            ],
+        )
+        .await;
 
         let published: Vec<(u64, String)> = drained(&mut received)
             .into_iter()
@@ -1247,7 +1254,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(published, [(3, "data/tenant_id=acme/7.parquet".to_owned())]);
+        assert_eq!(
+            published,
+            [(3, format!("data/tenant_id=acme/{flusher}.parquet"))]
+        );
         assert_eq!(sm.state().group.highest_kind, 0x05);
     }
 

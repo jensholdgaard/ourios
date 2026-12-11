@@ -66,20 +66,8 @@ async fn with_neither_log_nor_snapshot_holding_one_the_leader_appends_its_own() 
             (RFC 0065 §6.5, published entries raise it); see \
             the_kind_gate_holds_the_configuration_back_below_its_kind"]
 async fn the_kind_gate_holds_the_configuration_back() {
-    let cluster = Cluster::start(3, &[0]).await;
-    let leader = ready_leader(&cluster).await;
-    let voter = (0..3).find(|&i| i != leader).expect("a follower");
-    let mut steward = steward(MinerConfig::default());
-
-    reads_up_to(&cluster, voter, Control::HIGHEST_KIND - 1);
-    let held = pass(&mut steward, &cluster, leader, &[]).await;
-    assert_eq!(held.configured, None, "a voter reads below the kind");
-    assert_eq!(log(&cluster, leader).controls().highest_kind, 0);
-
-    reads_up_to(&cluster, voter, Control::HIGHEST_KIND);
-    let appended = pass(&mut steward, &cluster, leader, &[]).await;
-    assert_eq!(appended.configured, Some(body_of(&MinerConfig::default())));
-    cluster.shutdown().await;
+    the_gate_holds_the_configuration_until((Control::HIGHEST_KIND - 1, Control::HIGHEST_KIND))
+        .await;
 }
 
 /// The kind gate holds the first configuration entry, kind `0x04`, back
@@ -88,17 +76,23 @@ async fn the_kind_gate_holds_the_configuration_back() {
 /// this build reads, which moves as kinds are added.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_kind_gate_holds_the_configuration_back_below_its_kind() {
+    the_gate_holds_the_configuration_until((0x03, 0x04)).await;
+}
+
+/// A voter reading only through `below` holds the first configuration
+/// entry back; once it reads through `at`, the leader appends it.
+async fn the_gate_holds_the_configuration_until((below, at): (u8, u8)) {
     let cluster = Cluster::start(3, &[0]).await;
     let leader = ready_leader(&cluster).await;
     let voter = (0..3).find(|&i| i != leader).expect("a follower");
     let mut steward = steward(MinerConfig::default());
 
-    reads_up_to(&cluster, voter, 0x03);
+    reads_up_to(&cluster, voter, below);
     let held = pass(&mut steward, &cluster, leader, &[]).await;
     assert_eq!(held.configured, None, "a voter reads below the kind");
     assert_eq!(log(&cluster, leader).controls().highest_kind, 0);
 
-    reads_up_to(&cluster, voter, 0x04);
+    reads_up_to(&cluster, voter, at);
     let appended = pass(&mut steward, &cluster, leader, &[]).await;
     assert_eq!(appended.configured, Some(body_of(&MinerConfig::default())));
     cluster.shutdown().await;

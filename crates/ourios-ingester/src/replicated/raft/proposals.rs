@@ -17,7 +17,7 @@ use super::controls::HeldControls;
 use super::flusher::{self, Gate};
 use super::host::{GroupHost, GroupRaft};
 use super::id_blocks::{Reported, Reports};
-use super::learners::{Group, Tail};
+use super::learners::{Group, KindChanges, Tail};
 use super::log_store::GroupLogReader;
 use super::mining::GroupLogRead;
 use super::snapshot_record::GroupSnapshot;
@@ -44,6 +44,8 @@ struct Hosted {
     reports: Reports,
     /// How the kind gate asks the members which kinds they read.
     peers: Peers,
+    /// Held from the kind gate until a new kind's entry commits.
+    kinds: KindChanges,
 }
 
 impl Proposals {
@@ -60,6 +62,7 @@ impl Proposals {
                     one: Arc::default(),
                     reports: Reports::default(),
                     peers: peers.clone(),
+                    kinds: KindChanges::default(),
                 };
                 Some((group, hosted))
             })
@@ -85,6 +88,12 @@ impl Proposals {
     #[must_use]
     pub fn reports(&self, group: u32) -> Option<Reports> {
         self.groups.get(&group).map(|hosted| hosted.reports.clone())
+    }
+
+    /// The lock `group`'s steward holds while it changes the learners.
+    #[must_use]
+    pub fn kind_changes(&self, group: u32) -> Option<KindChanges> {
+        self.groups.get(&group).map(|hosted| hosted.kinds.clone())
     }
 }
 
@@ -117,18 +126,21 @@ impl Hosted {
             log: &self.log,
             sm: &self.sm,
         };
-        if group.controls().flusher != Some(report.proposer) {
-            return Err(Refusal::NotFlusher);
-        }
+        named(group, &report)?;
         self.fresh(&report).map_err(Refusal::Stale)?;
-        if let Some(kind) = Self::new_kind(&report, group.controls().highest_kind) {
-            self.admit(kind).await?;
-            // The gate round awaited the members: check the leadership and
-            // the log again as they stand now.
-            self.leads()?;
-            self.fresh(&report).map_err(Refusal::Stale)?;
-        }
-        let appended = self.append(&report).await?;
+        let appended = match Self::new_kind(&report, group.controls().highest_kind) {
+            Some(kind) => {
+                let _changing = self.kinds.hold().await;
+                self.admit(kind).await?;
+                // The gate's round awaited the members: checks 2, 4 and 5
+                // again, against the leadership and the log as they are now.
+                self.leads()?;
+                named(group, &report)?;
+                self.fresh(&report).map_err(Refusal::Stale)?;
+                self.append(&report).await?
+            }
+            None => self.append(&report).await?,
+        };
         // Only an accepted request counts toward the top-up.
         if let Some(mined) = report.mined {
             self.reports.record(Reported {
@@ -220,6 +232,15 @@ impl Hosted {
                 }),
             }),
         }
+    }
+}
+
+/// Check 4: `report`'s proposer is the flusher `group`'s log names.
+fn named(group: Group<'_>, report: &Report) -> Result<(), Refusal> {
+    if group.controls().flusher == Some(report.proposer) {
+        Ok(())
+    } else {
+        Err(Refusal::NotFlusher)
     }
 }
 

@@ -297,6 +297,49 @@ async fn a_queued_proposal_is_refused_once_another_flusher_is_named() {
     cluster.shutdown().await;
 }
 
+/// RFC 0065 §6.5, §6.8: a published entry of a new kind waits for the
+/// group's kind-change lock, which the steward holds while it changes the
+/// learners, and checks its proposer again once it holds it: a flusher
+/// assignment of another replica that commits while it waits refuses it
+/// as `not_flusher`, with nothing appended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_kind_waiting_on_a_membership_change_rechecks_its_flusher() {
+    let (cluster, leader, cut, targets) = proposing_with_targets().await;
+    let kinds = targets[leader].kind_changes(GROUP).expect("hosted");
+    let changing = kinds.hold().await;
+    let report = Report {
+        entry: Some(ProposedEntry::Published(ourios_wal::Published {
+            proposer: *cluster.id(3).uuid().as_bytes(),
+            key: "data/tenant_id=acme/f.parquet".to_owned(),
+            runs: vec![ourios_wal::PublishedRun {
+                seq: cut.index,
+                first_index: 0,
+                count: 5,
+            }],
+        })),
+        ..report(cluster.id(3), cut)
+    };
+    let (peers, addressee, request) = (
+        cluster.peers().clone(),
+        name(cluster.id(leader)),
+        report.request(GROUP),
+    );
+    let waiting = tokio::spawn(async move { peers.propose(&addressee, request, COMMIT).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished(), "it waits for the membership change");
+    let other = *cluster.id(4).uuid().as_bytes();
+    let entry = GroupEntry::Control(Control::FlusherAssignment(other));
+    let reassigned = super::propose(cluster.node(leader).raft(GROUP), entry).await;
+    drop(changing);
+
+    let outcome = waiting.await.expect("join");
+
+    assert_eq!(outcome, Outcome::NotFlusher);
+    let log = cluster.node(leader).host.log(GROUP).expect("hosted");
+    assert!(log.entry(reassigned + 1).is_none(), "nothing appended");
+    cluster.shutdown().await;
+}
+
 /// A proposal queued on a leader that loses the group while it waits is
 /// refused as `not_leader` once it holds the lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

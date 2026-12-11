@@ -100,13 +100,19 @@ impl HeldControls {
         let after_snapshot = || self.controls.range(after..).rev().map(|(_, c)| c);
         let flusher = after_snapshot().find_map(|c| match c {
             Control::FlusherAssignment(replica) => Some(NodeId::from(Uuid::from_bytes(*replica))),
-            Control::Checkpoint { .. } | Control::IdBlock { .. } | Control::MinerConfig(_) => None,
+            Control::Checkpoint { .. }
+            | Control::IdBlock { .. }
+            | Control::MinerConfig(_)
+            | Control::Published(_)
+            | Control::Erasure(_) => None,
         });
         let miner_config = after_snapshot().find_map(|c| match c {
             Control::MinerConfig(body) => Some(*body),
             Control::FlusherAssignment(_)
             | Control::Checkpoint { .. }
-            | Control::IdBlock { .. } => None,
+            | Control::IdBlock { .. }
+            | Control::Published(_)
+            | Control::Erasure(_) => None,
         });
         LogControls {
             highest_kind,
@@ -128,7 +134,9 @@ impl HeldControls {
                 Control::IdBlock { after, through } => ahead.then(IdBlock::new(after, through)),
                 Control::FlusherAssignment(_)
                 | Control::Checkpoint { .. }
-                | Control::MinerConfig(_) => ahead,
+                | Control::MinerConfig(_)
+                | Control::Published(_)
+                | Control::Erasure(_) => ahead,
             })
     }
 }
@@ -180,7 +188,9 @@ impl HeldControls {
                 }
                 Control::FlusherAssignment(_)
                 | Control::Checkpoint { .. }
-                | Control::MinerConfig(_) => (ahead, after),
+                | Control::MinerConfig(_)
+                | Control::Published(_)
+                | Control::Erasure(_) => (ahead, after),
             },
         );
         after
@@ -194,7 +204,9 @@ impl HeldControls {
                 Control::Checkpoint { cut, .. } => Some(cut),
                 Control::FlusherAssignment(_)
                 | Control::IdBlock { .. }
-                | Control::MinerConfig(_) => None,
+                | Control::MinerConfig(_)
+                | Control::Published(_)
+                | Control::Erasure(_) => None,
             })
             .max()
     }

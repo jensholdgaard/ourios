@@ -64,6 +64,8 @@ const KIND_FLUSHER_ASSIGNMENT: u8 = 0x01;
 const KIND_CHECKPOINT: u8 = 0x02;
 const KIND_ID_BLOCK: u8 = 0x03;
 const KIND_MINER_CONFIG: u8 = 0x04;
+const KIND_PUBLISHED: u8 = 0x05;
+const KIND_ERASURE: u8 = 0x06;
 const REPLICA_LEN: usize = 16;
 const CHECKPOINT_LEN: usize = REPLICA_LEN + LOG_ID_LEN + 1;
 const ID_BLOCK_LEN: usize = 16;
@@ -163,6 +165,10 @@ pub enum EntryBody<'a> {
     Control(Control),
 }
 
+mod bodies;
+
+pub use bodies::{Erasure, MAX_KEY_LEN, Published, PublishedRun};
+
 /// A control entry's kind and body (RFC 0065 §6.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Control {
@@ -181,6 +187,10 @@ pub enum Control {
     IdBlock { after: u64, through: u64 },
     /// The group's miner configuration, algorithm 1.
     MinerConfig(MinerConfigV1),
+    /// A file the flusher published and the positions it holds.
+    Published(Published),
+    /// An RFC 0047 §3.6 erasure.
+    Erasure(Erasure),
 }
 
 /// How the miner treats a record's `log.record.template` (RFC 0050 §3.2).
@@ -307,15 +317,19 @@ impl Control {
             Self::Checkpoint { .. } => KIND_CHECKPOINT,
             Self::IdBlock { .. } => KIND_ID_BLOCK,
             Self::MinerConfig(_) => KIND_MINER_CONFIG,
+            Self::Published(_) => KIND_PUBLISHED,
+            Self::Erasure(_) => KIND_ERASURE,
         }
     }
 
-    const fn body_len(&self) -> usize {
+    fn body_len(&self) -> usize {
         match self {
             Self::FlusherAssignment(_) => REPLICA_LEN,
             Self::Checkpoint { .. } => CHECKPOINT_LEN,
             Self::IdBlock { .. } => ID_BLOCK_LEN,
             Self::MinerConfig(_) => MINER_CONFIG_LEN,
+            Self::Published(published) => published.body_len(),
+            Self::Erasure(erasure) => erasure.body_len(),
         }
     }
 
@@ -338,12 +352,21 @@ impl Control {
         Self::read(bytes)
     }
 
-    /// Refuses an id block outside the id domain.
+    /// Refuses a kind this build does not read, an id block outside the
+    /// id domain, and a published or erasure body its kind's rules refuse.
+    /// Encoding goes through it, so no record is written that this build's
+    /// decoder would refuse, which would stop the group reopening.
     fn check(&self) -> Result<(), ReplicatedRecordError> {
-        match *self {
-            Self::IdBlock { after, through } if after >= through || through > MAX_TEMPLATE_ID => {
+        let found = self.kind();
+        if found > Self::HIGHEST_KIND {
+            return Err(ReplicatedRecordError::UnknownControlKind { found });
+        }
+        match self {
+            &Self::IdBlock { after, through } if after >= through || through > MAX_TEMPLATE_ID => {
                 Err(ReplicatedRecordError::InvalidIdBlock { after, through })
             }
+            Self::Published(published) => published.check(),
+            Self::Erasure(erasure) => erasure.check(),
             _ => Ok(()),
         }
     }
@@ -371,6 +394,8 @@ impl Control {
                 out.extend_from_slice(&through.to_le_bytes());
             }
             Self::MinerConfig(config) => out.extend_from_slice(&config.to_bytes()),
+            Self::Published(ref published) => published.write(out),
+            Self::Erasure(ref erasure) => erasure.write(out),
         }
     }
 
@@ -392,6 +417,13 @@ impl Control {
     }
 
     fn read(body: &[u8]) -> Result<Self, ReplicatedRecordError> {
+        Self::read_up_to(body, Self::HIGHEST_KIND)
+    }
+
+    /// The entry, reading kinds up to `highest` only: a kind above it is
+    /// unknown, so a replica refuses an entry it could not apply rather
+    /// than skip it (§6.5).
+    fn read_up_to(body: &[u8], highest: u8) -> Result<Self, ReplicatedRecordError> {
         // `WrongLength` counts every byte after the tag, the log id too.
         let Some((&kind, rest)) = body.split_first() else {
             return Err(wrong_length(TAG_CONTROL, LOG_ID_LEN + 1, LOG_ID_LEN));
@@ -411,6 +443,10 @@ impl Control {
                 .map_err(|_| wrong(MINER_CONFIG_LEN))
                 .and_then(MinerConfigV1::from_bytes)
                 .map(Self::MinerConfig),
+            KIND_PUBLISHED if KIND_PUBLISHED <= highest => {
+                Published::read(rest).map(Self::Published)
+            }
+            KIND_ERASURE if KIND_ERASURE <= highest => Erasure::read(rest).map(Self::Erasure),
             found => Err(ReplicatedRecordError::UnknownControlKind { found }),
         }
     }
@@ -603,6 +639,9 @@ pub enum ReplicatedRecordError {
     /// A miner configuration whose `upstream_templates` is not `0`, `1` or
     /// `2`.
     InvalidUpstreamTemplates { found: u8 },
+    /// A published or erasure body that is malformed or breaks its kind's
+    /// rules (§6.5).
+    InvalidControlBody { kind: u8, why: &'static str },
 }
 
 impl std::fmt::Display for ReplicatedRecordError {
@@ -635,6 +674,9 @@ impl std::fmt::Display for ReplicatedRecordError {
                 f,
                 "ReplicatedEntry miner configuration upstream_templates {found} is not 0, 1 or 2"
             ),
+            Self::InvalidControlBody { kind, why } => {
+                write!(f, "ReplicatedEntry control kind 0x{kind:02x}: {why}")
+            }
         }
     }
 }

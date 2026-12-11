@@ -11,7 +11,8 @@
 use std::fmt;
 
 use ourios_wal::{
-    BatchTime, Control, MinerConfigV1, RaftLogId, TenantBatch, TenantBatchError, UpstreamTemplates,
+    BatchTime, Control, Erasure, MinerConfigV1, Published, PublishedRun, RaftLogId, TenantBatch,
+    TenantBatchError, UpstreamTemplates,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -148,6 +149,57 @@ enum ControlDef {
         through: u64,
     },
     MinerConfig(#[serde(with = "MinerConfigV1Def")] MinerConfigV1),
+    Published(#[serde(with = "PublishedDef")] Published),
+    Erasure(#[serde(with = "ErasureDef")] Erasure),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Published")]
+struct PublishedDef {
+    proposer: [u8; 16],
+    key: String,
+    #[serde(with = "published_runs")]
+    runs: Vec<PublishedRun>,
+}
+
+/// A published entry's runs as `(seq, first_index, count)` triples.
+mod published_runs {
+    use ourios_wal::PublishedRun;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        runs: &[PublishedRun],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let triples: Vec<_> = runs
+            .iter()
+            .map(|run| (run.seq, run.first_index, run.count))
+            .collect();
+        triples.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<PublishedRun>, D::Error> {
+        let triples = Vec::<(u64, u32, u32)>::deserialize(deserializer)?;
+        Ok(triples
+            .into_iter()
+            .map(|(seq, first_index, count)| PublishedRun {
+                seq,
+                first_index,
+                count,
+            })
+            .collect())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Erasure")]
+struct ErasureDef {
+    request: u64,
+    tenant: String,
+    column: String,
+    value: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -222,6 +274,18 @@ impl fmt::Display for GroupEntry {
                 f,
                 "MinerConfig(algorithm 1, prefix_depth {}, similarity_threshold {})",
                 config.prefix_depth, config.similarity_threshold
+            ),
+            Self::Control(Control::Published(published)) => write!(
+                f,
+                "Published({}, {} run(s) through seq {})",
+                published.key,
+                published.runs.len(),
+                published.highest_seq()
+            ),
+            Self::Control(Control::Erasure(erasure)) => write!(
+                f,
+                "Erasure(request {}, tenant {:?}, {})",
+                erasure.request, erasure.tenant, erasure.column
             ),
         }
     }

@@ -132,6 +132,8 @@ pub enum Refusal {
     NotFlusher,
     /// The report or the checkpoint is behind the leader's log.
     Stale(String),
+    /// The kind gate holds the entry's kind back: a member may not read it.
+    KindUnsupported,
     /// Not a refusal: the entry may have been appended.
     Failed(String),
 }
@@ -175,6 +177,16 @@ pub(super) async fn serve(
 fn parse(request: &ProposeRequest) -> Result<Report, String> {
     let proposer = <[u8; 16]>::try_from(request.proposer.as_slice())
         .map_err(|_| format!("a proposer of {} bytes, not 16", request.proposer.len()))?;
+    if let Some(entry) = request
+        .entry
+        .as_ref()
+        .filter(|e| e.len() > Control::MAX_BYTES)
+    {
+        return Err(format!(
+            "an entry of {} bytes exceeds the WAL frame cap",
+            entry.len()
+        ));
+    }
     let entry = match request.entry.as_deref().map(Control::from_bytes) {
         None => None,
         Some(Ok(control)) => Some(proposed(control, proposer)?),
@@ -235,6 +247,10 @@ fn refusal(refusal: Refusal) -> Status {
             "not_flusher",
         ),
         Refusal::Stale(why) => refused(Status::failed_precondition(why), "stale"),
+        Refusal::KindUnsupported => refused(
+            Status::unavailable("a member may not read the entry's kind yet"),
+            "kind_unsupported",
+        ),
         Refusal::Failed(why) => Status::unavailable(why),
     }
 }
@@ -257,6 +273,9 @@ pub enum Outcome {
     NotFlusher,
     /// The report or checkpoint is behind the leader's log.
     Stale(String),
+    /// The kind gate holds the entry's kind back until every member reads
+    /// it, as a rolling upgrade does: nothing was appended.
+    KindUnsupported,
     /// The entry may have committed; the proposal may be sent again.
     Uncertain(String),
 }
@@ -330,6 +349,7 @@ fn classify(status: &Status) -> Outcome {
         (Some("malformed"), _) => Outcome::Malformed(message()),
         (Some("not_flusher"), _) => Outcome::NotFlusher,
         (Some("stale"), _) => Outcome::Stale(message()),
+        (Some("kind_unsupported"), _) => Outcome::KindUnsupported,
         _ => Outcome::Uncertain(message()),
     }
 }

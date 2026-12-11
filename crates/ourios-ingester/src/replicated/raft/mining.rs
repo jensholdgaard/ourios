@@ -243,6 +243,21 @@ impl IdReserver for LogBlocks {
 pub trait GroupLogRead: Send {
     /// The entry at `index`, if the log holds it.
     fn entry(&self, index: u64) -> Option<Entry>;
+
+    /// Whether the entry at `index` is a batch; a log whose entries are
+    /// costly to copy answers without copying one.
+    fn is_batch(&self, index: u64) -> bool {
+        self.entry(index).is_some_and(|entry| is_batch(&entry))
+    }
+}
+
+/// Whether `entry` is a batch.
+#[must_use]
+pub fn is_batch(entry: &Entry) -> bool {
+    matches!(
+        entry.payload,
+        openraft::EntryPayload::Normal(GroupEntry::Batch(_))
+    )
 }
 
 /// A group's log shared by the readers that need it.
@@ -251,6 +266,10 @@ pub type SharedLog = Arc<dyn GroupLogRead + Sync>;
 impl<T: GroupLogRead + Sync + ?Sized> GroupLogRead for Arc<T> {
     fn entry(&self, index: u64) -> Option<Entry> {
         (**self).entry(index)
+    }
+
+    fn is_batch(&self, index: u64) -> bool {
+        (**self).is_batch(index)
     }
 }
 

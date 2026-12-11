@@ -174,7 +174,7 @@ impl Hold {
 
 /// What the kind gate decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Gate {
+pub(super) enum Gate {
     /// Every member reads the kind.
     Reads,
     Held(Hold),
@@ -550,7 +550,7 @@ fn committed_learners(metrics: &RaftMetrics<RaftTypes>, placed: &[&str]) -> Vec<
 /// the UUID it is a member as, with a kind at or above it, and the term
 /// and membership are unchanged once they have. The leader reads every
 /// kind it appends.
-async fn gate(
+pub(super) async fn gate(
     raft: &GroupRaft,
     metrics: &RaftMetrics<RaftTypes>,
     tail: Tail<'_>,

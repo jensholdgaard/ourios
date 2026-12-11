@@ -8,20 +8,21 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use openraft::EntryPayload;
 use openraft::async_runtime::WatchReceiver as _;
 use openraft::errors::{ClientWriteError, RaftError};
 use ourios_wal::{Control, Published};
 
 use super::codec::{raft_id, wal_id};
 use super::controls::HeldControls;
+use super::flusher::{self, Gate};
 use super::host::{GroupHost, GroupRaft};
 use super::id_blocks::{Reported, Reports};
-use super::learners::Group;
+use super::learners::{Group, Tail};
 use super::log_store::GroupLogReader;
 use super::mining::GroupLogRead;
 use super::snapshot_record::GroupSnapshot;
 use super::state_machine::GroupSm;
+use super::transport::Peers;
 use super::transport::propose::{ProposeTarget, Proposed, Refusal};
 use super::transport::propose::{ProposedCheckpoint, ProposedEntry, Report};
 use super::types::{GroupEntry, LogId};
@@ -41,12 +42,14 @@ struct Hosted {
     one: Arc<tokio::sync::Mutex<()>>,
     /// The latest report it accepted.
     reports: Reports,
+    /// How the kind gate asks the members which kinds they read.
+    peers: Peers,
 }
 
 impl Proposals {
-    /// The groups `host` runs.
+    /// The groups `host` runs, gating a new kind through `peers`.
     #[must_use]
-    pub fn new(host: &GroupHost) -> Self {
+    pub fn new(host: &GroupHost, peers: &Peers) -> Self {
         let groups = host
             .groups()
             .filter_map(|group| {
@@ -56,6 +59,7 @@ impl Proposals {
                     sm: host.state_machine(group)?.clone(),
                     one: Arc::default(),
                     reports: Reports::default(),
+                    peers: peers.clone(),
                 };
                 Some((group, hosted))
             })
@@ -117,6 +121,13 @@ impl Hosted {
             return Err(Refusal::NotFlusher);
         }
         self.fresh(&report).map_err(Refusal::Stale)?;
+        if let Some(kind) = Self::new_kind(&report, group.controls().highest_kind) {
+            self.admit(kind).await?;
+            // The gate round awaited the members: check the leadership and
+            // the log again as they stand now.
+            self.leads()?;
+            self.fresh(&report).map_err(Refusal::Stale)?;
+        }
         let appended = self.append(&report).await?;
         // Only an accepted request counts toward the top-up.
         if let Some(mined) = report.mined {
@@ -151,6 +162,34 @@ impl Hosted {
                 })
             }
             Err(e) => Err(Refusal::Failed(e.to_string())),
+        }
+    }
+
+    /// The kind of `report`'s entry when the log has never held it, which
+    /// the kind gate must admit first (§6.5). A checkpoint's kind is below
+    /// the configuration a checkpoint needs in force, so only a published
+    /// entry's can be new.
+    fn new_kind(report: &Report, highest_kind: u8) -> Option<u8> {
+        let kind = match report.entry {
+            Some(ProposedEntry::Published(_)) => Published::KIND,
+            _ => return None,
+        };
+        (kind > highest_kind).then_some(kind)
+    }
+
+    /// Check 6: the kind gate admits `kind`, else `kind_unsupported`, or
+    /// `not_leader` once the term changed during its round.
+    async fn admit(&self, kind: u8) -> Result<(), Refusal> {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        let tail = Tail {
+            placed: &[],
+            peers: &self.peers,
+            patience: flusher::PATIENCE,
+        };
+        match flusher::gate(&self.raft, &metrics, tail, kind).await {
+            Gate::Reads => Ok(()),
+            Gate::Held(_) => Err(Refusal::KindUnsupported),
+            Gate::Deposed => self.leads().and(Err(Refusal::NotLeader { leader: None })),
         }
     }
 
@@ -229,14 +268,15 @@ fn stale_runs(
     view: &View<'_>,
 ) -> Result<(), String> {
     let above = last_cut.map_or(0, |cut| cut.index);
-    match published
-        .runs
-        .iter()
-        .find(|run| !(run.seq > above && is_committed_batch(view, run.seq)))
+    // Runs are ascending, so each distinct `seq` is checked once.
+    let mut seqs: Vec<u64> = published.runs.iter().map(|run| run.seq).collect();
+    seqs.dedup();
+    match seqs
+        .into_iter()
+        .find(|&seq| !(seq > above && is_committed_batch(view, seq)))
     {
-        Some(run) => Err(format!(
-            "seq {} is no committed batch entry above the last cut",
-            run.seq
+        Some(seq) => Err(format!(
+            "seq {seq} is no committed batch entry above the last cut"
         )),
         None => Ok(()),
     }
@@ -245,10 +285,7 @@ fn stale_runs(
 /// Whether the entry at `index` is a batch at or below the commit index.
 fn is_committed_batch(view: &View<'_>, index: u64) -> bool {
     let committed = view.committed.is_some_and(|c| index <= c.index);
-    committed
-        && view.log.entry(index).is_some_and(|entry| {
-            matches!(entry.payload, EntryPayload::Normal(GroupEntry::Batch(_)))
-        })
+    committed && view.log.is_batch(index)
 }
 
 /// Check 5's checkpoint arm, `last_cut` being the last applied one.

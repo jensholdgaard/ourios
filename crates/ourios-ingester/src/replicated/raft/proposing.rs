@@ -77,7 +77,10 @@ impl Proposing {
                 "the leader of group {} refused the flusher's proposal as malformed: {why}",
                 self.group,
             ),
-            Delivered::Accepted { .. } | Delivered::Stale(_) | Delivered::Undelivered(_) => {}
+            Delivered::Accepted { .. }
+            | Delivered::Stale(_)
+            | Delivered::KindUnsupported
+            | Delivered::Undelivered(_) => {}
         }
         delivered
     }

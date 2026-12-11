@@ -14,6 +14,7 @@ use super::super::super::mining::GroupLogRead as _;
 use super::super::super::mining::tests::{batch_at, block, corpus, time};
 use super::super::super::proposals::Proposals;
 use super::super::super::telemetry::Meters;
+use super::super::super::transport::Identity;
 use super::super::super::transport::propose::{Outcome, ProposedCheckpoint, ProposedEntry, Report};
 use super::super::super::types::{GroupEntry, LogId, NodeId};
 use super::super::Shape;
@@ -39,7 +40,7 @@ async fn proposing_with_targets() -> (Cluster, usize, LogId, Vec<Arc<Proposals>>
     let mut targets = Vec::new();
     for i in 0..5 {
         let host = &cluster.node(i).host;
-        let target = Arc::new(Proposals::new(host));
+        let target = Arc::new(Proposals::new(host, cluster.peers()));
         host.server().serve_proposals(Arc::clone(&target) as _);
         targets.push(target);
     }
@@ -170,6 +171,49 @@ async fn the_leader_appends_the_named_flushers_published_entry() {
     };
     let refused = propose(&cluster, leader, &not_a_batch).await;
     assert!(matches!(refused, Outcome::Stale(_)), "{refused:?}");
+    cluster.shutdown().await;
+}
+
+/// RFC 0065 §6.5, §6.8 check 6: while a member answers `Identify` reading
+/// only through `0x04`, the leader refuses the first published entry as
+/// `kind_unsupported` and appends nothing; once it reads `0x05` the same
+/// proposal is appended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_published_entry_waits_for_every_member_to_read_its_kind() {
+    let (cluster, leader, cut) = proposing().await;
+    let member = (0..5).find(|&i| i != leader).expect("another member");
+    let reads_up_to = |kind| {
+        let identity = Identity {
+            highest_control_kind: kind,
+            ..Identity::new(name(cluster.id(member)), cluster.id(member))
+        };
+        cluster.node(member).host.server().identify_as(identity);
+    };
+    let flusher = Report {
+        entry: Some(ProposedEntry::Published(ourios_wal::Published {
+            proposer: *cluster.id(3).uuid().as_bytes(),
+            key: "data/tenant_id=acme/f.parquet".to_owned(),
+            runs: vec![ourios_wal::PublishedRun {
+                seq: cut.index,
+                first_index: 0,
+                count: 5,
+            }],
+        })),
+        ..report(cluster.id(3), cut)
+    };
+    let log = cluster.node(leader).host.log(GROUP).expect("hosted");
+
+    reads_up_to(0x04);
+    let held = propose(&cluster, leader, &flusher).await;
+    assert_eq!(held, Outcome::KindUnsupported);
+    assert!(log.entry(cut.index + 1).is_none(), "nothing appended");
+
+    reads_up_to(ourios_wal::Published::KIND);
+    let admitted = propose(&cluster, leader, &flusher).await;
+    assert!(
+        matches!(admitted, Outcome::Accepted { appended: Some(_) }),
+        "{admitted:?}"
+    );
     cluster.shutdown().await;
 }
 

@@ -50,6 +50,9 @@ pub struct Erasure {
 }
 
 impl Published {
+    /// The control kind a published entry is.
+    pub const KIND: u8 = super::KIND_PUBLISHED;
+
     pub(super) fn body_len(&self) -> usize {
         REPLICA_LEN + 2 + self.key.len() + 4 + self.runs.len() * RUN_LEN
     }

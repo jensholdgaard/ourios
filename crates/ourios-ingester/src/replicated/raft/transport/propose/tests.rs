@@ -116,6 +116,39 @@ fn a_request_is_malformed_unless_its_entry_is_its_proposers() {
     }
 }
 
+/// RFC 0065 §6.8 check 6: a kind the gate holds back is `UNAVAILABLE`,
+/// marked `kind_unsupported`, and reads back as a refusal, not as an
+/// uncertain answer that a retry at once could resolve.
+#[test]
+fn a_held_kind_is_unavailable_and_reads_back_as_unsupported() {
+    let status = refusal(Refusal::KindUnsupported);
+    assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(classify(&status), Outcome::KindUnsupported);
+}
+
+/// An entry whose frame the WAL could not hold is malformed before it is
+/// decoded, not refused by the log's append once the checks pass.
+#[test]
+fn an_entry_past_the_frame_cap_is_malformed() {
+    let runs = Control::MAX_BYTES / 16 + 1;
+    let oversized = ourios_wal::Published {
+        runs: (0..runs)
+            .map(|n| ourios_wal::PublishedRun {
+                seq: 240,
+                first_index: u32::try_from(n).expect("fits"),
+                count: 1,
+            })
+            .collect(),
+        ..published_by(flusher())
+    };
+    let request = ProposeRequest {
+        entry: Some(Control::Published(oversized).to_bytes()),
+        ..report().request(9)
+    };
+    let refused = parse(&request).expect_err("malformed");
+    assert!(refused.contains("frame cap"), "{refused}");
+}
+
 #[test]
 fn each_refusal_reads_back_as_the_outcome_it_proves() {
     let read = |r: Refusal| classify(&refusal(r));

@@ -526,6 +526,13 @@ impl GroupLogRead for GroupLogReader {
     fn entry(&self, index: u64) -> Option<Entry> {
         lock_index(&self.index).entries.get(&index).cloned()
     }
+
+    fn is_batch(&self, index: u64) -> bool {
+        lock_index(&self.index)
+            .entries
+            .get(&index)
+            .is_some_and(super::mining::is_batch)
+    }
 }
 
 // As above.

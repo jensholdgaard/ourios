@@ -301,7 +301,7 @@ pub(super) async fn mining_group_over(
     let mut targets = Vec::new();
     for i in 0..5 {
         let host = &cluster.node(i).host;
-        let target = Arc::new(Proposals::new(host));
+        let target = Arc::new(Proposals::new(host, cluster.peers()));
         host.server().serve_proposals(Arc::clone(&target) as _);
         targets.push(target);
     }

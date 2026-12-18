@@ -34,7 +34,6 @@ use super::codec::{self, Replayed};
 use super::controls::ControlHistory;
 pub use super::controls::{HeldControls, LogControls};
 use super::gate::SyncGate;
-use super::mining::GroupLogRead;
 use super::retry;
 use super::telemetry::{Component, Storage, Takeovers};
 use super::types::{Entry, GroupEntry, LogId, RaftTypes, Vote};
@@ -522,12 +521,6 @@ impl RaftLogReader<RaftTypes> for GroupLogReader {
     }
 }
 
-impl GroupLogRead for GroupLogReader {
-    fn entry(&self, index: u64) -> Option<Entry> {
-        lock_index(&self.index).entries.get(&index).cloned()
-    }
-}
-
 // As above.
 #[allow(clippy::unused_async_trait_impl)]
 impl RaftLogReader<RaftTypes> for GroupLog {
@@ -722,6 +715,8 @@ impl Writer {
         Flush::Failed(e)
     }
 }
+
+mod read;
 
 #[cfg(test)]
 pub(super) mod test_hooks {

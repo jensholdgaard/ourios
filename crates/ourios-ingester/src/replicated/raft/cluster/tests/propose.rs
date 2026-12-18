@@ -14,7 +14,8 @@ use super::super::super::mining::GroupLogRead as _;
 use super::super::super::mining::tests::{batch_at, block, corpus, time};
 use super::super::super::proposals::Proposals;
 use super::super::super::telemetry::Meters;
-use super::super::super::transport::propose::{Outcome, ProposedCheckpoint, Report};
+use super::super::super::transport::Identity;
+use super::super::super::transport::propose::{Outcome, ProposedCheckpoint, ProposedEntry, Report};
 use super::super::super::types::{GroupEntry, LogId, NodeId};
 use super::super::Shape;
 use super::mining::{commit_all, with_learners};
@@ -39,7 +40,7 @@ async fn proposing_with_targets() -> (Cluster, usize, LogId, Vec<Arc<Proposals>>
     let mut targets = Vec::new();
     for i in 0..5 {
         let host = &cluster.node(i).host;
-        let target = Arc::new(Proposals::new(host));
+        let target = Arc::new(Proposals::new(host, cluster.peers()));
         host.server().serve_proposals(Arc::clone(&target) as _);
         targets.push(target);
     }
@@ -67,10 +68,10 @@ fn report(proposer: NodeId, cut: LogId) -> Report {
         proposer,
         mined: Some(cut),
         unstarted: 0,
-        checkpoint: Some(ProposedCheckpoint {
+        entry: Some(ProposedEntry::Checkpoint(ProposedCheckpoint {
             cut,
             highest_kind: HIGHEST_KIND,
-        }),
+        })),
     }
 }
 
@@ -115,6 +116,104 @@ async fn the_leader_appends_the_named_flushers_checkpoint() {
     applied_everywhere(&cluster, cut).await;
     let again = propose(&cluster, leader, &flusher).await;
     assert!(matches!(again, Outcome::Stale(_)), "{again:?}");
+    cluster.shutdown().await;
+}
+
+/// RFC 0065 §6.7, §6.8: the leader appends the named flusher's published
+/// entry, naming committed batches, and every replica's log holds it at
+/// the answered index; one naming an entry that is no batch is `stale`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_leader_appends_the_named_flushers_published_entry() {
+    let (cluster, leader, cut) = proposing().await;
+    let published = |seq| ourios_wal::Published {
+        proposer: *cluster.id(3).uuid().as_bytes(),
+        key: "data/tenant_id=acme/f.parquet".to_owned(),
+        runs: vec![ourios_wal::PublishedRun {
+            seq,
+            first_index: 0,
+            count: 5,
+        }],
+    };
+    let flusher = Report {
+        entry: Some(ProposedEntry::Published(published(cut.index))),
+        ..report(cluster.id(3), cut)
+    };
+
+    let outcome = propose(&cluster, leader, &flusher).await;
+
+    let Outcome::Accepted {
+        appended: Some(appended),
+    } = outcome
+    else {
+        panic!("accepted with an entry, not {outcome:?}");
+    };
+    for i in 0..5 {
+        let log = cluster.node(i).host.log(GROUP).expect("hosted");
+        let held = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(entry) = log.entry(appended.index) {
+                    break entry;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("replicated");
+        let expected = GroupEntry::Control(Control::Published(published(cut.index)));
+        assert!(
+            matches!(held.payload, openraft::EntryPayload::Normal(ref e) if *e == expected),
+            "node {i}"
+        );
+    }
+    let not_a_batch = Report {
+        entry: Some(ProposedEntry::Published(published(cut.index - 4))),
+        ..report(cluster.id(3), cut)
+    };
+    let refused = propose(&cluster, leader, &not_a_batch).await;
+    assert!(matches!(refused, Outcome::Stale(_)), "{refused:?}");
+    cluster.shutdown().await;
+}
+
+/// RFC 0065 §6.5, §6.8 check 6: while a member answers `Identify` reading
+/// only through `0x04`, the leader refuses the first published entry as
+/// `kind_unsupported` and appends nothing; once it reads `0x05` the same
+/// proposal is appended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_published_entry_waits_for_every_member_to_read_its_kind() {
+    let (cluster, leader, cut) = proposing().await;
+    let member = (0..5).find(|&i| i != leader).expect("another member");
+    let reads_up_to = |kind| {
+        let identity = Identity {
+            highest_control_kind: kind,
+            ..Identity::new(name(cluster.id(member)), cluster.id(member))
+        };
+        cluster.node(member).host.server().identify_as(identity);
+    };
+    let flusher = Report {
+        entry: Some(ProposedEntry::Published(ourios_wal::Published {
+            proposer: *cluster.id(3).uuid().as_bytes(),
+            key: "data/tenant_id=acme/f.parquet".to_owned(),
+            runs: vec![ourios_wal::PublishedRun {
+                seq: cut.index,
+                first_index: 0,
+                count: 5,
+            }],
+        })),
+        ..report(cluster.id(3), cut)
+    };
+    let log = cluster.node(leader).host.log(GROUP).expect("hosted");
+
+    reads_up_to(0x04);
+    let held = propose(&cluster, leader, &flusher).await;
+    assert_eq!(held, Outcome::KindUnsupported);
+    assert!(log.entry(cut.index + 1).is_none(), "nothing appended");
+
+    reads_up_to(ourios_wal::Published::KIND);
+    let admitted = propose(&cluster, leader, &flusher).await;
+    assert!(
+        matches!(admitted, Outcome::Accepted { appended: Some(_) }),
+        "{admitted:?}"
+    );
     cluster.shutdown().await;
 }
 
@@ -198,6 +297,49 @@ async fn a_queued_proposal_is_refused_once_another_flusher_is_named() {
     cluster.shutdown().await;
 }
 
+/// RFC 0065 §6.5, §6.8: a published entry of a new kind waits for the
+/// group's kind-change lock, which the steward holds while it changes the
+/// learners, and checks its proposer again once it holds it: a flusher
+/// assignment of another replica that commits while it waits refuses it
+/// as `not_flusher`, with nothing appended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_kind_waiting_on_a_membership_change_rechecks_its_flusher() {
+    let (cluster, leader, cut, targets) = proposing_with_targets().await;
+    let kinds = targets[leader].kind_changes(GROUP).expect("hosted");
+    let changing = kinds.hold().await;
+    let report = Report {
+        entry: Some(ProposedEntry::Published(ourios_wal::Published {
+            proposer: *cluster.id(3).uuid().as_bytes(),
+            key: "data/tenant_id=acme/f.parquet".to_owned(),
+            runs: vec![ourios_wal::PublishedRun {
+                seq: cut.index,
+                first_index: 0,
+                count: 5,
+            }],
+        })),
+        ..report(cluster.id(3), cut)
+    };
+    let (peers, addressee, request) = (
+        cluster.peers().clone(),
+        name(cluster.id(leader)),
+        report.request(GROUP),
+    );
+    let waiting = tokio::spawn(async move { peers.propose(&addressee, request, COMMIT).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished(), "it waits for the membership change");
+    let other = *cluster.id(4).uuid().as_bytes();
+    let entry = GroupEntry::Control(Control::FlusherAssignment(other));
+    let reassigned = super::propose(cluster.node(leader).raft(GROUP), entry).await;
+    drop(changing);
+
+    let outcome = waiting.await.expect("join");
+
+    assert_eq!(outcome, Outcome::NotFlusher);
+    let log = cluster.node(leader).host.log(GROUP).expect("hosted");
+    assert!(log.entry(reassigned + 1).is_none(), "nothing appended");
+    cluster.shutdown().await;
+}
+
 /// A proposal queued on a leader that loses the group while it waits is
 /// refused as `not_leader` once it holds the lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -220,7 +362,7 @@ async fn a_queued_proposal_is_refused_once_its_leader_is_replaced() {
         }
     };
     let report_only = Report {
-        checkpoint: None,
+        entry: None,
         ..report(cluster.id(3), cut)
     };
 
@@ -266,7 +408,7 @@ async fn a_queued_proposal_is_refused_once_a_caught_up_follower_takes_over() {
         .expect("replaced");
     };
     let report_only = Report {
-        checkpoint: None,
+        entry: None,
         ..report(cluster.id(3), cut)
     };
 
@@ -337,7 +479,7 @@ async fn a_queued_proposal_is_refused_once_the_leader_hands_over() {
         .expect("replaced");
     };
     let report_only = Report {
-        checkpoint: None,
+        entry: None,
         ..report(cluster.id(3), cut)
     };
 
@@ -356,7 +498,7 @@ async fn the_leader_keeps_the_report_it_accepts_for_the_top_up() {
     let reports = targets[leader].reports(GROUP).expect("hosted");
     let accepted = Report {
         unstarted: 1,
-        checkpoint: None,
+        entry: None,
         ..report(cluster.id(3), cut)
     };
 

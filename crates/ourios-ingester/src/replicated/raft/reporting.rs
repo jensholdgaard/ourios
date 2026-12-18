@@ -112,7 +112,7 @@ fn to_send(sent: Option<Seen>, observed: Observed, forced: bool) -> Option<Repor
         proposer: observed.proposer,
         mined: Some(followed),
         unstarted: observed.unstarted,
-        checkpoint: None,
+        entry: None,
     })
 }
 
@@ -174,7 +174,7 @@ mod tests {
             proposer: NodeId::from(3),
             mined: Some(id(20)),
             unstarted,
-            checkpoint: None,
+            entry: None,
         }
     }
 

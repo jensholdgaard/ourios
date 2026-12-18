@@ -136,6 +136,9 @@ impl Node {
         if let Some(reports) = self.proposals.reports(group) {
             steward = steward.with_reports(reports);
         }
+        if let Some(kinds) = self.proposals.kind_changes(group) {
+            steward = steward.with_kind_changes(kinds);
+        }
         let placed = background.placed.get(&group).cloned().unwrap_or_default();
         let peers = self.peers.clone();
         Some(tokio::spawn(async move {

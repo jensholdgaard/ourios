@@ -4,6 +4,8 @@
 //! gate, and over a snapshot whose checkpoint purged every one, RFC0065.31's
 //! leader arm.
 
+use std::time::Duration;
+
 use ourios_config::MinerConfig;
 use ourios_wal::{Control, MinerConfigV1};
 
@@ -179,5 +181,29 @@ async fn rfc0065_31_a_leader_after_a_purging_checkpoint_appends_the_snapshots_sh
         .expect("a third");
     caught_up(&cluster, successor, follower).await;
     assert_eq!(applied(&cluster, follower), Some(expected));
+    cluster.shutdown().await;
+}
+
+/// RFC 0065 §6.5: the steward changes the learners only while it holds the
+/// group's kind-change lock, which `Propose` holds while it admits a new
+/// kind, so a pass waits for that admission to end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_waits_while_a_new_kind_is_admitted() {
+    let cluster = Cluster::start(3, &[0]).await;
+    let leader = ready_leader(&cluster).await;
+    let kinds = crate::replicated::raft::learners::KindChanges::default();
+    let mut steward = steward(MinerConfig::default()).with_kind_changes(kinds.clone());
+    let admitting = kinds.hold().await;
+
+    let configured = {
+        let passing = pass(&mut steward, &cluster, leader, &[]);
+        tokio::pin!(passing);
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut passing).await;
+        assert!(early.is_err(), "the pass waits for the admission");
+        drop(admitting);
+        passing.await.configured
+    };
+
+    assert_eq!(configured, Some(body_of(&MinerConfig::default())));
     cluster.shutdown().await;
 }

@@ -28,6 +28,9 @@ pub enum Delivered {
     Stale(String),
     /// A defect in the request.
     Malformed(String),
+    /// The leader holds the entry's kind back until every member reads it:
+    /// propose it again later.
+    KindUnsupported,
     /// No leader took it: every node tried proved it did not, or the tries
     /// ran out on uncertain answers.
     Undelivered(String),
@@ -82,6 +85,7 @@ impl Proposer {
                 Outcome::NotFlusher => return Delivered::NotFlusher { leader: target },
                 Outcome::Stale(why) => return Delivered::Stale(why),
                 Outcome::Malformed(why) => return Delivered::Malformed(why),
+                Outcome::KindUnsupported => return Delivered::KindUnsupported,
                 // The same node again: it may have appended it, and a copy
                 // is refused or ignored.
                 Outcome::Uncertain(why) => {

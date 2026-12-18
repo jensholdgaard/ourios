@@ -204,7 +204,7 @@ pub async fn start(
     };
     let identity = Identity::new(node_id.clone(), id);
     let host = open_host(spec, identity, Clients::only(tail_clients)).await?;
-    let proposals = Arc::new(Proposals::new(&host));
+    let proposals = Arc::new(Proposals::new(&host, &peers));
     Ok(Node {
         id,
         host,

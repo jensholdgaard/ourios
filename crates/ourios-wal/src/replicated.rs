@@ -309,6 +309,11 @@ impl Control {
     /// too (RFC 0065 §6.8).
     pub const HIGHEST_KIND: u8 = KIND_PUBLISHED;
 
+    /// The most bytes a control entry's kind and body can hold: with its
+    /// record tag and log id, its frame must fit
+    /// [`MAX_FRAME_BYTES`](crate::MAX_FRAME_BYTES).
+    pub const MAX_BYTES: usize = crate::MAX_FRAME_BYTES - ENTRY_PREFIX_LEN;
+
     /// The entry's kind byte.
     #[must_use]
     pub const fn kind(&self) -> u8 {

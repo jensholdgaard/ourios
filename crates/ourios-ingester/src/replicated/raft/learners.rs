@@ -11,6 +11,7 @@
 //! [`super::flusher`] pass names another.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use openraft::async_runtime::WatchReceiver as _;
@@ -62,6 +63,19 @@ impl Group<'_> {
         // found purged.
         let held = self.log.held_controls();
         held.over(self.sm.snapshot().as_ref())
+    }
+}
+
+/// A group's membership changes and its leader's first append of each
+/// new kind, held one at a time (§6.5: the two never overlap). The
+/// steward holds it from planning a learner change until the change
+/// commits, and `Propose` from its kind gate until its entry commits.
+#[derive(Debug, Clone, Default)]
+pub struct KindChanges(Arc<tokio::sync::Mutex<()>>);
+
+impl KindChanges {
+    pub async fn hold(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.0.lock().await
     }
 }
 

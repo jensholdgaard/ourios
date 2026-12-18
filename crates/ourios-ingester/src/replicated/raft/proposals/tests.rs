@@ -12,8 +12,9 @@ use crate::replicated::raft::mining::tests::{HeldLog, with_threshold};
 use crate::replicated::raft::snapshot_record::{
     GroupMinerConfig, GroupSnapshot, GroupState, SnapshotMeta,
 };
-use crate::replicated::raft::transport::propose::{ProposedCheckpoint, Report};
+use crate::replicated::raft::transport::propose::{ProposedCheckpoint, ProposedEntry, Report};
 use crate::replicated::raft::types::{Entry, GroupEntry, LogId, NodeId};
+use ourios_wal::{Published, PublishedRun};
 
 fn id(term: u64, index: u64) -> LogId {
     LogId {
@@ -92,7 +93,9 @@ fn report(mined: Option<LogId>, cut: Option<(LogId, u8)>) -> Report {
         proposer: flusher(),
         mined,
         unstarted: 0,
-        checkpoint: cut.map(|(cut, highest_kind)| ProposedCheckpoint { cut, highest_kind }),
+        entry: cut.map(|(cut, highest_kind)| {
+            ProposedEntry::Checkpoint(ProposedCheckpoint { cut, highest_kind })
+        }),
     }
 }
 
@@ -249,4 +252,73 @@ fn at_an_entry_the_snapshot_covers_is_the_snapshots() {
 
     assert_eq!(at.highest_kind, CONFIG);
     assert!(at.configured);
+}
+
+impl Log {
+    /// The log with a batch entry at each of `indexes`.
+    fn with_batches(mut self, indexes: &[u64]) -> Self {
+        use crate::replicated::raft::mining::tests::{batch_at, corpus, time};
+        let lines = corpus();
+        for &index in indexes {
+            let batch = batch_at(time(1), "acme", &lines[..1]);
+            self.entries.0.insert(
+                index,
+                Entry {
+                    log_id: id(2, index),
+                    payload: EntryPayload::Normal(batch),
+                },
+            );
+        }
+        self
+    }
+}
+
+fn published(mined: LogId, runs: &[(u64, u32)]) -> Report {
+    Report {
+        proposer: flusher(),
+        mined: Some(mined),
+        unstarted: 0,
+        entry: Some(ProposedEntry::Published(Published {
+            proposer: *flusher().uuid().as_bytes(),
+            key: "data/tenant_id=acme/f.parquet".to_owned(),
+            runs: runs
+                .iter()
+                .map(|&(seq, first_index)| PublishedRun {
+                    seq,
+                    first_index,
+                    count: 1,
+                })
+                .collect(),
+        })),
+    }
+}
+
+/// RFC 0065 §6.8 check 5's published arm: every run names a batch entry
+/// of the log at or below the commit index, above the last applied cut.
+#[test]
+fn a_published_entry_naming_committed_batches_past_the_last_cut_is_fresh() {
+    let log = Log::configured_at(1).with_batches(&[6, 8]);
+    let snapshot = snapshot_at(id(2, 5));
+    let fresh = published(id(2, 10), &[(6, 0), (8, 2)]);
+    assert_eq!(checked(&log, Some(&snapshot), 10, &fresh), Ok(()));
+}
+
+#[test]
+fn a_published_entry_naming_anything_else_is_stale() {
+    let log = Log::configured_at(1).with_batches(&[4, 6, 8]);
+    let snapshot = snapshot_at(id(2, 5));
+    for (runs, why) in [
+        (&[(4, 0)][..], "a batch at or below the last cut"),
+        (&[(6, 0), (7, 0)][..], "an entry that is no batch"),
+        (&[(2, 0)][..], "a control entry"),
+        (&[(11, 0)][..], "past the log"),
+    ] {
+        let report = published(id(2, 10), runs);
+        assert!(
+            checked(&log, Some(&snapshot), 10, &report).is_err(),
+            "{why}"
+        );
+    }
+    let above_commit = published(id(2, 10), &[(8, 0)]);
+    assert!(checked(&log, Some(&snapshot), 7, &above_commit).is_err());
 }

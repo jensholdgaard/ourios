@@ -822,19 +822,20 @@ impl ParquetRecordSink {
 /// lock** — the coordinator's off-lock publish step (issue #302). Mirrors
 /// [`ParquetRecordSink::flush_partition`]'s encode+put without the buffer
 /// bookkeeping (the caller settles via [`ParquetRecordSink::note_published`] /
-/// [`ParquetRecordSink::requeue`]).
+/// [`ParquetRecordSink::requeue`]). The object key it wrote.
 fn publish_partition(
     store: &Store,
     key: &PartitionKey,
     records: &[MinedRecord],
     promoted: &PromotedAttributes,
-) -> Result<(), FlushError> {
+) -> Result<String, FlushError> {
     let bytes = encode_records_to_parquet_with_promoted(records, DEFAULT_ZSTD_LEVEL, promoted)
         .map_err(FlushError::Encode)?;
+    let object = object_key(key);
     store
-        .put_blocking(&object_key(key), bytes)
+        .put_blocking(&object, bytes)
         .map_err(FlushError::Store)?;
-    Ok(())
+    Ok(object)
 }
 
 /// Outstanding off-lock publish accounting (issue #578), shared by every
@@ -1311,7 +1312,7 @@ impl SharedParquetSink {
         trigger: &'static str,
         registered: Epoch,
     ) -> bool {
-        let failed = self.publish_unrequeued(batches, trigger, |_, _| {});
+        let failed = self.publish_unrequeued(batches, trigger, |_, _, _| {});
         let all_published = failed.is_empty();
         self.requeue(failed, registered);
         all_published
@@ -1321,14 +1322,15 @@ impl SharedParquetSink {
     /// put failed come back to the caller, which requeues them under
     /// whatever ordering it owes the capture (RFC 0052 §3.1's handoff).
     ///
-    /// `on_stored` sees each partition once its put succeeded, with exactly
-    /// the records that were stored: a quarantined record never reaches it,
-    /// and a partition that failed is not reported even when others landed.
+    /// `on_stored` sees each partition once its put succeeded, with the
+    /// object key it was written to and exactly the records that were
+    /// stored: a quarantined record never reaches it, and a partition that
+    /// failed is not reported even when others landed.
     pub(crate) fn publish_unrequeued(
         &self,
         batches: Vec<(PartitionKey, Vec<MinedRecord>)>,
         trigger: &'static str,
-        mut on_stored: impl FnMut(&PartitionKey, &[MinedRecord]),
+        mut on_stored: impl FnMut(&PartitionKey, &str, &[MinedRecord]),
     ) -> Vec<(PartitionKey, Vec<MinedRecord>)> {
         let mut requeue = Vec::new();
         let (store, promoted, batches) = {
@@ -1345,10 +1347,10 @@ impl SharedParquetSink {
         for (key, records) in batches {
             let start = Instant::now();
             match publish_partition(&store, &key, &records, &promoted) {
-                Ok(()) => {
+                Ok(object) => {
                     self.lock()
                         .note_published(records.len(), start.elapsed(), trigger);
-                    on_stored(&key, &records);
+                    on_stored(&key, &object, &records);
                 }
                 Err(FlushError::Encode(WriterError::Batch(e))) if is_per_record_rejection(&e) => {
                     // Permanent per-record rejection: requeueing would
@@ -1358,10 +1360,10 @@ impl SharedParquetSink {
                     if kept.is_empty() {
                         continue;
                     }
-                    if publish_partition(&store, &key, &kept, &promoted).is_ok() {
+                    if let Ok(object) = publish_partition(&store, &key, &kept, &promoted) {
                         self.lock()
                             .note_published(kept.len(), start.elapsed(), trigger);
-                        on_stored(&key, &kept);
+                        on_stored(&key, &object, &kept);
                     } else {
                         self.lock().note_flush_error();
                         requeue.push((key, kept));
@@ -1587,7 +1589,7 @@ mod tests {
                 (blocked_key.clone(), vec![blocked_row]),
             ],
             "test",
-            |key, stored| seen.push((key.clone(), stored.to_vec())),
+            |key, _, stored| seen.push((key.clone(), stored.to_vec())),
         );
 
         assert_eq!(
@@ -1602,6 +1604,36 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![blocked_key],
             "the failed partition comes back for requeue, unreported"
+        );
+    }
+
+    /// `on_stored` names the object each partition was written to, so a
+    /// caller can point at that exact file (RFC 0065 §6.7's published
+    /// entry): the key is in the store, under the partition's path.
+    #[test]
+    fn on_stored_names_the_object_it_wrote() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = Store::local(dir.path()).expect("local store");
+        let handle = SharedParquetSink::new(ParquetRecordSink::new(store.clone(), never_flush()));
+        let row = rec("ok");
+        let key = PartitionKey::derive(&row).expect("key");
+
+        let mut named = Vec::new();
+        let failed = handle.publish_unrequeued(
+            vec![(key.clone(), vec![row])],
+            "test",
+            |_, object, stored| named.push((object.to_owned(), stored.len())),
+        );
+
+        assert!(failed.is_empty());
+        let [(object, rows)] = named.as_slice() else {
+            panic!("one partition stored, not {named:?}");
+        };
+        assert_eq!(*rows, 1);
+        assert!(object.starts_with("data/tenant_id=ok/"), "{object}");
+        assert!(
+            store.get_blocking(object).is_ok(),
+            "{object} is in the store"
         );
     }
 

@@ -178,7 +178,12 @@ pub(crate) struct Feed {
     returns: Returns,
     #[cfg(feature = "openfga")]
     graph: Option<Arc<crate::graph_emitter::GraphEmitter>>,
+    stored: Option<StoredFiles>,
 }
+
+/// Told of each file a feed stored: the object key it was written to and
+/// exactly the records in it.
+pub type StoredFiles = Arc<dyn Fn(&str, &[MinedRecord]) + Send + Sync>;
 
 impl Feed {
     pub(crate) fn new(returns: Returns) -> Self {
@@ -186,7 +191,13 @@ impl Feed {
             returns,
             #[cfg(feature = "openfga")]
             graph: None,
+            stored: None,
         }
+    }
+
+    pub(crate) fn with_stored_files(mut self, stored: StoredFiles) -> Self {
+        self.stored = Some(stored);
+        self
     }
 
     /// Put `records` back into the buffers, dated against `registered`,
@@ -233,12 +244,16 @@ impl Feed {
         // `Gathered` is `()` without the `openfga` feature.
         #[cfg_attr(not(feature = "openfga"), allow(clippy::let_unit_value))]
         let mut tuples = Gathered::default();
-        let failed =
-            self.returns
-                .record
-                .publish_unrequeued(records, trigger, |partition, stored| {
-                    self.gather(&mut tuples, partition, stored);
-                });
+        let failed = self.returns.record.publish_unrequeued(
+            records,
+            trigger,
+            |partition, object, stored| {
+                self.gather(&mut tuples, partition, stored);
+                if let Some(told) = &self.stored {
+                    told(object, stored);
+                }
+            },
+        );
         let published = failed.is_empty();
         if !published {
             self.requeue(failed, registered);

@@ -179,7 +179,7 @@ impl PublishCoordinator {
     /// succeeded; a quarantined record is in none.
     ///
     /// Attach before the coordinator is cloned or its publisher handed
-    /// out, as [`Self::with_graph_emitter`].
+    /// out, as `with_graph_emitter` is.
     #[must_use]
     pub fn with_stored_files(mut self, stored: StoredFiles) -> Self {
         self.feed = self.feed.with_stored_files(stored);
@@ -625,6 +625,39 @@ mod tests {
             store.get_blocking(object).is_ok(),
             "{object} is in the store"
         );
+    }
+
+    /// A stored-file observer that panics does not stop the write: every
+    /// other partition is still published, and the write reports success,
+    /// since the rows are durable whatever the observer did.
+    #[test]
+    fn a_panicking_observer_does_not_stop_the_write() {
+        let tmp = tempfile::TempDir::new().expect("temp");
+        let data_root = tmp.path().join("data");
+        let audit_root = tmp.path().join("audit");
+        std::fs::create_dir_all(&data_root).expect("data root");
+        std::fs::create_dir_all(&audit_root).expect("audit root");
+        let records = SharedParquetSink::new(ParquetRecordSink::new(
+            Store::local(&data_root).expect("data store"),
+            never_age(),
+        ));
+        let audit = SharedParquetAuditSink::new(BufferingAuditSink::new(
+            Store::local(&audit_root).expect("audit store"),
+            1024,
+        ));
+        let coord = PublishCoordinator::new(records.clone(), audit.clone()).with_stored_files(
+            std::sync::Arc::new(|_: &str, _: &[MinedRecord]| panic!("observer defect")),
+        );
+
+        for tenant in ["acme", "globex"] {
+            records.clone().emit(mined(tenant));
+            audit.clone().emit(created_event(tenant));
+        }
+        let published = coord.write_ordered(coord.drain_aged(), "age");
+
+        assert!(published, "both partitions are durable");
+        assert_eq!(records.buffered_records(), 0, "nothing left behind");
+        assert_eq!(data_files(&data_root).len(), 2, "both files written");
     }
 
     struct Stores {

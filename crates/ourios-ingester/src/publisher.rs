@@ -250,7 +250,7 @@ impl Feed {
             |partition, object, stored| {
                 self.gather(&mut tuples, partition, stored);
                 if let Some(told) = &self.stored {
-                    told(object, stored);
+                    tell(told, object, stored);
                 }
             },
         );
@@ -282,6 +282,18 @@ impl Feed {
             }
         }
         published
+    }
+}
+
+/// Tell `told` of a stored file. The file is durable whatever the
+/// observer does, so a panic in it is contained here rather than dropping
+/// the partitions still to publish or requeue.
+fn tell(told: &StoredFiles, object: &str, stored: &[MinedRecord]) {
+    let telling = std::panic::AssertUnwindSafe(|| told(object, stored));
+    if std::panic::catch_unwind(telling).is_err() {
+        tracing::error!(
+            "a stored-file observer panicked on {object}; the file is stored, the publish goes on"
+        );
     }
 }
 

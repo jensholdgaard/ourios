@@ -292,6 +292,8 @@ fn tell(told: &StoredFiles, object: &str, stored: &[MinedRecord]) {
     let telling = std::panic::AssertUnwindSafe(|| told(object, stored));
     if std::panic::catch_unwind(telling).is_err() {
         tracing::error!(
+            name: ourios_semconv::EVENT_OURIOS_RECEIVER_PUBLISH_OBSERVER_ERROR,
+            { { crate::metrics::ERROR_TYPE } = "panic" },
             "a stored-file observer panicked on {object}; the file is stored, the publish goes on"
         );
     }

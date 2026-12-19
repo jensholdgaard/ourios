@@ -1323,6 +1323,10 @@ pub const EVENT_OURIOS_RECEIVER_CADENCE_JOIN_ERROR: &str = "ourios.receiver.cade
 /// `ourios.receiver.publish.held` log event name.
 pub const EVENT_OURIOS_RECEIVER_PUBLISH_HELD: &str = "ourios.receiver.publish.held";
 
+/// `ourios.receiver.publish.observer.error` log event name.
+pub const EVENT_OURIOS_RECEIVER_PUBLISH_OBSERVER_ERROR: &str =
+    "ourios.receiver.publish.observer.error";
+
 /// `ourios.receiver.shutdown.error` log event name.
 pub const EVENT_OURIOS_RECEIVER_SHUTDOWN_ERROR: &str = "ourios.receiver.shutdown.error";
 

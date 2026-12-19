@@ -44,7 +44,7 @@ use ourios_parquet::PartitionKey;
 
 use crate::audit_sink::{SharedParquetAuditSink, Ticket};
 use crate::cadence::Epoch;
-use crate::publisher::{Feed, Publisher, Returns};
+use crate::publisher::{Feed, Publisher, Returns, StoredFiles};
 use crate::record_sink::{SharedParquetSink, TakenPartitions};
 
 /// An atomic snapshot of both sinks' buffers, taken under the miner lock and
@@ -170,6 +170,19 @@ impl PublishCoordinator {
         emitter: std::sync::Arc<crate::graph_emitter::GraphEmitter>,
     ) -> Self {
         self.feed = self.feed.with_graph_emitter(emitter);
+        self.publisher = Publisher::new(self.feed.clone());
+        self
+    }
+
+    /// Tell `stored` of every file this coordinator's feed stores, with the
+    /// key it was written to and exactly its records, once its put
+    /// succeeded; a quarantined record is in none.
+    ///
+    /// Attach before the coordinator is cloned or its publisher handed
+    /// out, as `with_graph_emitter` is.
+    #[must_use]
+    pub fn with_stored_files(mut self, stored: StoredFiles) -> Self {
+        self.feed = self.feed.with_stored_files(stored);
         self.publisher = Publisher::new(self.feed.clone());
         self
     }
@@ -569,6 +582,82 @@ mod tests {
             !data_files(&data_root).is_empty(),
             "the record partition is published once its audit event is durable",
         );
+    }
+
+    /// A coordinator told of stored files hears of each one its ordered
+    /// write stores, with the key the file was written to and exactly the
+    /// records in it (RFC 0065 §6.7's published entry).
+    #[test]
+    fn stored_files_are_reported_with_their_key_and_records() {
+        let tmp = tempfile::TempDir::new().expect("temp");
+        let data_root = tmp.path().join("data");
+        let audit_root = tmp.path().join("audit");
+        std::fs::create_dir_all(&data_root).expect("data root");
+        std::fs::create_dir_all(&audit_root).expect("audit root");
+        let store = Store::local(&data_root).expect("data store");
+        let records = SharedParquetSink::new(ParquetRecordSink::new(store.clone(), never_age()));
+        let audit = SharedParquetAuditSink::new(BufferingAuditSink::new(
+            Store::local(&audit_root).expect("audit store"),
+            1024,
+        ));
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, usize)>>> =
+            std::sync::Arc::default();
+        let into = std::sync::Arc::clone(&seen);
+        let coord = PublishCoordinator::new(records.clone(), audit.clone()).with_stored_files(
+            std::sync::Arc::new(move |object: &str, stored: &[MinedRecord]| {
+                into.lock()
+                    .expect("seen")
+                    .push((object.to_owned(), stored.len()));
+            }),
+        );
+
+        records.clone().emit(mined("checkout"));
+        records.clone().emit(mined("checkout"));
+        audit.clone().emit(created_event("checkout"));
+        assert!(coord.write_ordered(coord.drain_aged(), "age"));
+
+        let seen = seen.lock().expect("seen").clone();
+        let [(object, rows)] = seen.as_slice() else {
+            panic!("one file stored, not {seen:?}");
+        };
+        assert_eq!(*rows, 2);
+        assert!(
+            store.get_blocking(object).is_ok(),
+            "{object} is in the store"
+        );
+    }
+
+    /// A stored-file observer that panics does not stop the write: every
+    /// other partition is still published, and the write reports success,
+    /// since the rows are durable whatever the observer did.
+    #[test]
+    fn a_panicking_observer_does_not_stop_the_write() {
+        let tmp = tempfile::TempDir::new().expect("temp");
+        let data_root = tmp.path().join("data");
+        let audit_root = tmp.path().join("audit");
+        std::fs::create_dir_all(&data_root).expect("data root");
+        std::fs::create_dir_all(&audit_root).expect("audit root");
+        let records = SharedParquetSink::new(ParquetRecordSink::new(
+            Store::local(&data_root).expect("data store"),
+            never_age(),
+        ));
+        let audit = SharedParquetAuditSink::new(BufferingAuditSink::new(
+            Store::local(&audit_root).expect("audit store"),
+            1024,
+        ));
+        let coord = PublishCoordinator::new(records.clone(), audit.clone()).with_stored_files(
+            std::sync::Arc::new(|_: &str, _: &[MinedRecord]| panic!("observer defect")),
+        );
+
+        for tenant in ["acme", "globex"] {
+            records.clone().emit(mined(tenant));
+            audit.clone().emit(created_event(tenant));
+        }
+        let published = coord.write_ordered(coord.drain_aged(), "age");
+
+        assert!(published, "both partitions are durable");
+        assert_eq!(records.buffered_records(), 0, "nothing left behind");
+        assert_eq!(data_files(&data_root).len(), 2, "both files written");
     }
 
     struct Stores {

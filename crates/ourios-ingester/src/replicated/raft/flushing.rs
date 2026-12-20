@@ -30,8 +30,12 @@ use super::telemetry::Replays;
 use super::types::NodeId;
 use crate::audit_sink::{BufferingAuditSink, SharedParquetAuditSink};
 use crate::record_sink::{FlushConfig, ParquetRecordSink};
+use ourios_core::record::MinedRecord;
 use rebuild::{Rebuild, Slice};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+
+use super::announcing::{Stored, runs_of};
+use crate::publisher::StoredFiles;
 use tokio::time::MissedTickBehavior;
 
 /// Where and how a group's flusher publishes.
@@ -231,6 +235,9 @@ pub struct Flushing {
     #[cfg(test)]
     backlog_copies: usize,
     current: watch::Sender<Option<Arc<Publication>>>,
+    /// Where each file its publication stores is announced (§6.7), when
+    /// this replica proposes published entries.
+    announced: Option<mpsc::UnboundedSender<Stored>>,
 }
 
 impl Flushing {
@@ -251,6 +258,17 @@ impl Flushing {
             #[cfg(test)]
             backlog_copies: 0,
             current: watch::Sender::new(None),
+            announced: None,
+        }
+    }
+
+    /// Announce each file its publication stores on `announced`, for the
+    /// flusher's published entries (RFC 0065 §6.7).
+    #[must_use]
+    pub(super) fn announcing(self, announced: mpsc::UnboundedSender<Stored>) -> Self {
+        Self {
+            announced: Some(announced),
+            ..self
         }
     }
 
@@ -500,6 +518,12 @@ impl Flushing {
                 ParquetRecordSink::new(store.clone(), flush).with_promoted_attributes(promoted);
             let events = SharedParquetAuditSink::new(BufferingAuditSink::new(store, audit_ceiling));
             let publication = Publication::new(log, records, events);
+            let publication = match &self.announced {
+                Some(announced) => {
+                    publication.with_stored_files(stored_files(log, announced.clone()))
+                }
+                None => publication,
+            };
             // RFC 0047 §3.3: the rows a flusher publishes feed the graph, as
             // the local receiver's do.
             #[cfg(feature = "openfga")]
@@ -543,6 +567,22 @@ pub(super) enum Unread {
         error_type: &'static str,
         error: String,
     },
+}
+
+/// Tell `announced` of each file stored, with the runs of the group log
+/// `log` it holds; a file holding none is not announced.
+fn stored_files(log: u32, announced: mpsc::UnboundedSender<Stored>) -> StoredFiles {
+    Arc::new(move |key: &str, records: &[MinedRecord]| {
+        let runs = runs_of(log, records);
+        if !runs.is_empty() {
+            // Closed only once the flusher's group stops, with nothing
+            // left to propose.
+            let _ = announced.send(Stored {
+                key: key.to_owned(),
+                runs,
+            });
+        }
+    })
 }
 
 /// The log id `formed.json` records for `group`.

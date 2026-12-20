@@ -51,9 +51,35 @@ impl Proposing {
         Some(self.send(report, leader).await)
     }
 
+    /// Send `report`, carrying a published entry (§6.7); what came of it,
+    /// `None` before its raft runs. A refusal as `malformed` is the
+    /// caller's to report: the checkpoint's event does not describe it.
+    pub(super) async fn announce(&self, report: &Report) -> Option<Delivered> {
+        let leader = self.leader()?;
+        Some(self.deliver(report, leader).await)
+    }
+
+    /// [`Self::deliver`], reporting a refusal as `malformed` as the
+    /// checkpoint's failure.
+    async fn send(&self, report: &Report, leadership: (Option<String>, u64)) -> Delivered {
+        let delivered = self.deliver(report, leadership).await;
+        if let Delivered::Malformed(why) = &delivered {
+            tracing::warn!(
+                name: semconv::EVENT_OURIOS_WAL_REPLICATION_CHECKPOINT_FAILED,
+                {
+                    { semconv::OURIOS_WAL_GROUP } = i64::from(self.group),
+                    { crate::metrics::ERROR_TYPE } = "_OTHER",
+                },
+                "the leader of group {} refused the flusher's proposal as malformed: {why}",
+                self.group,
+            );
+        }
+        delivered
+    }
+
     /// Send `report` to `leader`, in `term`, never to the node that refused
     /// this flusher as `not_flusher` in it.
-    async fn send(&self, report: &Report, (leader, term): (Option<String>, u64)) -> Delivered {
+    async fn deliver(&self, report: &Report, (leader, term): (Option<String>, u64)) -> Delivered {
         let refused = self
             .refused
             .lock()
@@ -63,24 +89,9 @@ impl Proposing {
             .filter(|(_, refused_in)| *refused_in == term)
             .map(|(node, _)| node);
         let delivered = self.proposer.send(report, refused.as_deref(), leader).await;
-        match &delivered {
-            Delivered::NotFlusher { leader } => {
-                *self.refused.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Some((leader.clone(), term));
-            }
-            Delivered::Malformed(why) => tracing::warn!(
-                name: semconv::EVENT_OURIOS_WAL_REPLICATION_CHECKPOINT_FAILED,
-                {
-                    { semconv::OURIOS_WAL_GROUP } = i64::from(self.group),
-                    { crate::metrics::ERROR_TYPE } = "_OTHER",
-                },
-                "the leader of group {} refused the flusher's proposal as malformed: {why}",
-                self.group,
-            ),
-            Delivered::Accepted { .. }
-            | Delivered::Stale(_)
-            | Delivered::KindUnsupported
-            | Delivered::Undelivered(_) => {}
+        if let Delivered::NotFlusher { leader } = &delivered {
+            *self.refused.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((leader.clone(), term));
         }
         delivered
     }

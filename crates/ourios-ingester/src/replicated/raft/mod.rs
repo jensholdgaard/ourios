@@ -6,6 +6,7 @@
 //! the writer's reply, so one fsync completes every record queued while
 //! the previous one ran.
 
+mod announcing;
 pub mod bundle;
 mod checkpoint;
 mod checkpointer;

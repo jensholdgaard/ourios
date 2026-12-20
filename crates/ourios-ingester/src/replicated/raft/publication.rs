@@ -72,6 +72,16 @@ impl Publication {
         }
     }
 
+    /// Tell `stored` of each file it publishes, with the file's key and
+    /// exactly its records.
+    #[must_use]
+    pub fn with_stored_files(self, stored: crate::publisher::StoredFiles) -> Self {
+        Self {
+            coordinator: self.coordinator.with_stored_files(stored),
+            ..self
+        }
+    }
+
     /// Feed the RFC 0047 §3.3 graph from the rows it publishes.
     #[cfg(feature = "openfga")]
     #[must_use]

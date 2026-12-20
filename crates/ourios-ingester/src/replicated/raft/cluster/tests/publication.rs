@@ -326,6 +326,65 @@ pub(super) async fn mining_group_over(
     (cluster, stores, last, (leader, targets), mined)
 }
 
+/// The published entries the leader's log holds, as they stand.
+fn published_entries(cluster: &Cluster, leader: usize) -> Vec<ourios_wal::Published> {
+    use super::super::super::mining::GroupLogRead as _;
+    use openraft::async_runtime::WatchReceiver as _;
+    let log = cluster.node(leader).host.log(GROUP).expect("hosted");
+    let committed = cluster
+        .node(leader)
+        .raft(GROUP)
+        .metrics()
+        .borrow_watched()
+        .last_log_index
+        .unwrap_or(0);
+    (1..=committed)
+        .filter_map(|index| log.entry(index))
+        .filter_map(|entry| match entry.payload {
+            openraft::EntryPayload::Normal(GroupEntry::Control(Control::Published(p))) => Some(p),
+            _ => None,
+        })
+        .collect()
+}
+
+/// RFC 0065 §6.7: after each file it stores, the flusher proposes a
+/// published entry naming the file's key and exactly the positions it
+/// holds, and the leader appends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_flusher_announces_each_file_it_stores() {
+    let (cluster, stores, _, (leader, _), _) = mining_group().await;
+    let flusher = *cluster.id(3).uuid().as_bytes();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let entries = loop {
+        let entries = published_entries(&cluster, leader);
+        if !entries.is_empty() {
+            break entries;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no published entry reached the leader's log"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    for entry in entries {
+        assert_eq!(entry.proposer, flusher);
+        let bytes = stores[0]
+            .get_blocking(&entry.key)
+            .expect("the named file is stored");
+        let rows = Reader::open_bytes(bytes.into())
+            .expect("open")
+            .read_all()
+            .expect("read");
+        assert_eq!(
+            entry.runs,
+            super::super::super::announcing::runs_of(LOG, &rows)
+        );
+    }
+    cluster.shutdown().await;
+}
+
 /// The `bundle.bin` keys `store` holds for [`LOG`].
 fn bundles(store: &Store) -> Vec<String> {
     let keys = store

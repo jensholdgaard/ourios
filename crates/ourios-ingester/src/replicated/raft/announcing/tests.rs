@@ -3,7 +3,7 @@ use ourios_core::tenant::TenantId;
 use ourios_wal::{Control, PublishedRun};
 
 use super::super::proposer::Delivered;
-use super::{MAX_RUNS, Step, after, chunked, entries, runs_of};
+use super::{MAX_RUNS, Step, after, chunked, entries, runs_of, uncovered};
 
 fn at(position: Option<(u32, u64, u32)>) -> MinedRecord {
     MinedRecord {
@@ -109,20 +109,24 @@ fn the_most_runs_an_entry_carries_fit_a_frame() {
     }
 }
 
-/// RFC 0065 §6.8: a held kind or no leader is tried again; an answer that
-/// settles the entry, or one a retry cannot mend, ends it.
+/// RFC 0065 §6.8: a held kind, no leader, or a run the leader's newer cut
+/// passed is tried again, the last with what the replica's cut leaves
+/// once it applies that checkpoint; an answer that settles the entry, or
+/// one a retry cannot mend, ends it.
 #[test]
-fn only_a_held_kind_or_no_leader_is_tried_again() {
+fn a_held_kind_no_leader_or_a_passed_run_is_tried_again() {
     for again in [
         None,
         Some(Delivered::KindUnsupported),
         Some(Delivered::Undelivered("no leader".to_owned())),
+        Some(Delivered::Stale(
+            "a run at or below the leader's cut".to_owned(),
+        )),
     ] {
         assert_eq!(after(again.as_ref()), Step::Again, "{again:?}");
     }
     for done in [
         Delivered::Accepted { appended: None },
-        Delivered::Stale("behind".to_owned()),
         Delivered::NotFlusher {
             leader: "n".to_owned(),
         },
@@ -130,4 +134,22 @@ fn only_a_held_kind_or_no_leader_is_tried_again() {
     ] {
         assert_eq!(after(Some(&done)), Step::Done, "{done:?}");
     }
+}
+
+/// An entry is proposed with only the runs above the applied cut: a run a
+/// checkpoint passed is in the store, and the leader would refuse the
+/// whole entry as stale for it. With none left, nothing is proposed.
+#[test]
+fn runs_a_checkpoint_passed_are_left_out() {
+    let entry = ourios_wal::Published {
+        proposer: [3; 16],
+        key: "k".to_owned(),
+        runs: vec![run(9, 0, 2), run(10, 0, 1), run(11, 4, 3)],
+    };
+
+    let left = uncovered(&entry, Some(10)).expect("a run above the cut");
+    assert_eq!(left.runs, [run(11, 4, 3)]);
+    assert_eq!((left.key.as_str(), left.proposer), ("k", [3; 16]));
+    assert_eq!(uncovered(&entry, None), Some(entry.clone()));
+    assert_eq!(uncovered(&entry, Some(11)), None);
 }

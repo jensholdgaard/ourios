@@ -113,8 +113,14 @@ impl Announcing {
     /// Propose `entry` until it is accepted or no longer of use, or the
     /// flusher stops sending files.
     async fn announce(&self, entry: &Published, files: &mpsc::UnboundedReceiver<Stored>) {
-        while !files.is_closed() && self.wanted(entry) {
-            let delivered = match self.report(entry) {
+        while !files.is_closed() && self.proposing.named() {
+            // The cut is read again at each try: a checkpoint can apply
+            // while one waits, and the leader refuses a run it passed.
+            let applied = self.proposing.applied_cut().map(|cut| cut.index);
+            let Some(left) = uncovered(entry, applied) else {
+                return;
+            };
+            let delivered = match self.report(&left) {
                 Some(report) => self.proposing.announce(&report).await,
                 None => None,
             };
@@ -123,17 +129,6 @@ impl Announcing {
             }
             tokio::time::sleep(self.retry).await;
         }
-    }
-
-    /// Whether `entry` can still hide anything: this replica is the
-    /// flusher, which every replica checks again, and no applied
-    /// checkpoint has passed its rows, which are then in the store anyway.
-    fn wanted(&self, entry: &Published) -> bool {
-        self.proposing.named()
-            && self
-                .proposing
-                .applied_cut()
-                .is_none_or(|cut| cut.index < entry.highest_seq())
     }
 
     /// The flusher's current report carrying `entry`; `None` before its
@@ -151,6 +146,24 @@ impl Announcing {
     }
 }
 
+/// `entry` with only the runs above `applied`, the cut of the last
+/// checkpoint the replica applied; `None` when none is. A run at or below
+/// it is in the store, which serves its rows alone, and the leader refuses
+/// a whole entry naming one as stale.
+fn uncovered(entry: &Published, applied: Option<u64>) -> Option<Published> {
+    let above = applied.unwrap_or(0);
+    let runs: Vec<PublishedRun> = entry
+        .runs
+        .iter()
+        .filter(|run| run.seq > above)
+        .copied()
+        .collect();
+    (!runs.is_empty()).then(|| Published {
+        runs,
+        ..entry.clone()
+    })
+}
+
 /// What to do with an entry after one proposal of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -159,18 +172,20 @@ enum Step {
 }
 
 /// Again while the leader holds the kind back (§6.8 check 6), no leader
-/// took it, or there was nothing to send yet; done once accepted, behind
-/// the log, or refused as not the flusher. A `malformed` refusal is done
-/// too: `entries` builds only what check 3 accepts, so it would be a
-/// version skew that a retry cannot mend.
+/// took it, there was nothing to send yet, or the leader found it stale:
+/// its cut can be ahead of the replica's, which drops the runs it passed
+/// once that checkpoint applies here, and the miner's report moves on.
+/// Done once accepted or refused as not the flusher. A `malformed`
+/// refusal is done too: `entries` builds only what check 3 accepts, so it
+/// would be a version skew that a retry cannot mend.
 fn after(delivered: Option<&Delivered>) -> Step {
     match delivered {
-        None | Some(Delivered::KindUnsupported | Delivered::Undelivered(_)) => Step::Again,
+        None
+        | Some(Delivered::KindUnsupported | Delivered::Undelivered(_) | Delivered::Stale(_)) => {
+            Step::Again
+        }
         Some(
-            Delivered::Accepted { .. }
-            | Delivered::Stale(_)
-            | Delivered::NotFlusher { .. }
-            | Delivered::Malformed(_),
+            Delivered::Accepted { .. } | Delivered::NotFlusher { .. } | Delivered::Malformed(_),
         ) => Step::Done,
     }
 }

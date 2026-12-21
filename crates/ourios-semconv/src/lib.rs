@@ -1451,6 +1451,10 @@ pub const EVENT_OURIOS_WAL_REPLICATION_LAYOUT_UNCHECKED: &str =
 pub const EVENT_OURIOS_WAL_REPLICATION_PUBLICATION_HELD: &str =
     "ourios.wal.replication.publication.held";
 
+/// `ourios.wal.replication.published_entry.dropped` log event name.
+pub const EVENT_OURIOS_WAL_REPLICATION_PUBLISHED_ENTRY_DROPPED: &str =
+    "ourios.wal.replication.published_entry.dropped";
+
 /// `ourios.wal.replication.restore.held` log event name.
 pub const EVENT_OURIOS_WAL_REPLICATION_RESTORE_HELD: &str = "ourios.wal.replication.restore.held";
 

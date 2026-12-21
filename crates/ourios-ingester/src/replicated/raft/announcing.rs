@@ -22,6 +22,12 @@ const MAX_RUNS: usize = (Control::MAX_BYTES - 1 - 16 - 2 - MAX_KEY_LEN - 4) / RU
 
 const RUN_BYTES: usize = 8 + 4 + 4;
 
+/// How many stored files' entries wait to reach the leader before the
+/// next one is dropped: they wait only while no leader takes them, and a
+/// dropped one loses nothing, its rows served from the tail until a
+/// checkpoint passes them (§6.6).
+pub(super) const PENDING: usize = 4096;
+
 /// The runs `records` hold in the group log whose id is `log`: ascending,
 /// each a stretch of consecutive records of one batch, a position held
 /// twice counted once.
@@ -101,7 +107,7 @@ impl Announcing {
     }
 
     /// Propose each file `files` names until its sender is dropped.
-    pub(super) async fn run(self, mut files: mpsc::UnboundedReceiver<Stored>) {
+    pub(super) async fn run(self, mut files: mpsc::Receiver<Stored>) {
         let proposer = *self.proposing.replica().uuid().as_bytes();
         while let Some(file) = files.recv().await {
             for entry in entries(proposer, &file.key, &file.runs) {
@@ -112,7 +118,7 @@ impl Announcing {
 
     /// Propose `entry` until it is accepted or no longer of use, or the
     /// flusher stops sending files.
-    async fn announce(&self, entry: &Published, files: &mpsc::UnboundedReceiver<Stored>) {
+    async fn announce(&self, entry: &Published, files: &mpsc::Receiver<Stored>) {
         while !files.is_closed() && self.proposing.named() {
             // The cut is read again at each try: a checkpoint can apply
             // while one waits, and the leader refuses a run it passed.
@@ -172,21 +178,24 @@ enum Step {
 }
 
 /// Again while the leader holds the kind back (§6.8 check 6), no leader
-/// took it, there was nothing to send yet, or the leader found it stale:
-/// its cut can be ahead of the replica's, which drops the runs it passed
-/// once that checkpoint applies here, and the miner's report moves on.
-/// Done once accepted or refused as not the flusher. A `malformed`
-/// refusal is done too: `entries` builds only what check 3 accepts, so it
-/// would be a version skew that a retry cannot mend.
+/// took it, there was nothing to send yet, the leader found it stale (its
+/// cut can be ahead of the replica's, which drops the runs it passed once
+/// that checkpoint applies here), or it named another flusher: that can be
+/// an assignment it has not committed, which a later leader drops, and
+/// the loop ends anyway once the applied assignment no longer names this
+/// replica. Done once accepted. A `malformed` refusal is done too:
+/// `entries` builds only what check 3 accepts, so it would be a version
+/// skew that a retry cannot mend.
 fn after(delivered: Option<&Delivered>) -> Step {
     match delivered {
+        Some(Delivered::Accepted { .. } | Delivered::Malformed(_)) => Step::Done,
         None
-        | Some(Delivered::KindUnsupported | Delivered::Undelivered(_) | Delivered::Stale(_)) => {
-            Step::Again
-        }
-        Some(
-            Delivered::Accepted { .. } | Delivered::NotFlusher { .. } | Delivered::Malformed(_),
-        ) => Step::Done,
+        | Some(
+            Delivered::KindUnsupported
+            | Delivered::Undelivered(_)
+            | Delivered::Stale(_)
+            | Delivered::NotFlusher { .. },
+        ) => Step::Again,
     }
 }
 

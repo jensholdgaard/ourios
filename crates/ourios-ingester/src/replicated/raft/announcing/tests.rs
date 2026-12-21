@@ -109,12 +109,13 @@ fn the_most_runs_an_entry_carries_fit_a_frame() {
     }
 }
 
-/// RFC 0065 §6.8: a held kind, no leader, or a run the leader's newer cut
-/// passed is tried again, the last with what the replica's cut leaves
-/// once it applies that checkpoint; an answer that settles the entry, or
-/// one a retry cannot mend, ends it.
+/// RFC 0065 §6.8: a held kind, no leader, a run the leader's newer cut
+/// passed, or another flusher in the leader's log (an assignment a later
+/// leader may drop) is tried again; acceptance, or an answer a retry
+/// cannot mend, ends it. The loop ends too once the applied assignment
+/// names another replica.
 #[test]
-fn a_held_kind_no_leader_or_a_passed_run_is_tried_again() {
+fn every_answer_but_acceptance_or_a_defect_is_tried_again() {
     for again in [
         None,
         Some(Delivered::KindUnsupported),
@@ -122,14 +123,14 @@ fn a_held_kind_no_leader_or_a_passed_run_is_tried_again() {
         Some(Delivered::Stale(
             "a run at or below the leader's cut".to_owned(),
         )),
+        Some(Delivered::NotFlusher {
+            leader: "n".to_owned(),
+        }),
     ] {
         assert_eq!(after(again.as_ref()), Step::Again, "{again:?}");
     }
     for done in [
         Delivered::Accepted { appended: None },
-        Delivered::NotFlusher {
-            leader: "n".to_owned(),
-        },
         Delivered::Malformed("skew".to_owned()),
     ] {
         assert_eq!(after(Some(&done)), Step::Done, "{done:?}");

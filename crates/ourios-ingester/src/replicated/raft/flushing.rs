@@ -237,7 +237,7 @@ pub struct Flushing {
     current: watch::Sender<Option<Arc<Publication>>>,
     /// Where each file its publication stores is announced (§6.7), when
     /// this replica proposes published entries.
-    announced: Option<mpsc::UnboundedSender<Stored>>,
+    announced: Option<mpsc::Sender<Stored>>,
 }
 
 impl Flushing {
@@ -265,7 +265,7 @@ impl Flushing {
     /// Announce each file its publication stores on `announced`, for the
     /// flusher's published entries (RFC 0065 §6.7).
     #[must_use]
-    pub(super) fn announcing(self, announced: mpsc::UnboundedSender<Stored>) -> Self {
+    pub(super) fn announcing(self, announced: mpsc::Sender<Stored>) -> Self {
         Self {
             announced: Some(announced),
             ..self
@@ -520,7 +520,7 @@ impl Flushing {
             let publication = Publication::new(log, records, events);
             let publication = match &self.announced {
                 Some(announced) => {
-                    publication.with_stored_files(stored_files(log, announced.clone()))
+                    publication.with_stored_files(stored_files(log, self.group, announced.clone()))
                 }
                 None => publication,
             };
@@ -569,18 +569,31 @@ pub(super) enum Unread {
     },
 }
 
-/// Tell `announced` of each file stored, with the runs of the group log
-/// `log` it holds; a file holding none is not announced.
-fn stored_files(log: u32, announced: mpsc::UnboundedSender<Stored>) -> StoredFiles {
+/// Tell `announced` of each file `group` stores, with the runs of its log
+/// `log` it holds; a file holding none is not announced. A file the full
+/// queue cannot take is dropped and reported, never waited for: this runs
+/// on the publish path.
+fn stored_files(log: u32, group: u32, announced: mpsc::Sender<Stored>) -> StoredFiles {
     Arc::new(move |key: &str, records: &[MinedRecord]| {
         let runs = runs_of(log, records);
-        if !runs.is_empty() {
-            // Closed only once the flusher's group stops, with nothing
-            // left to propose.
-            let _ = announced.send(Stored {
-                key: key.to_owned(),
-                runs,
-            });
+        if runs.is_empty() {
+            return;
+        }
+        let file = Stored {
+            key: key.to_owned(),
+            runs,
+        };
+        match announced.try_send(file) {
+            Err(mpsc::error::TrySendError::Full(file)) => tracing::warn!(
+                name: semconv::EVENT_OURIOS_WAL_REPLICATION_PUBLISHED_ENTRY_DROPPED,
+                { { semconv::OURIOS_WAL_GROUP } = i64::from(group) },
+                "group {group}'s flusher drops the published entry of {}: the entries waiting \
+                 for its leader fill their bound; the tail serves its rows until a checkpoint",
+                file.key,
+            ),
+            // Closed only once the flusher's group stops, with nothing left
+            // to propose.
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
     })
 }
@@ -610,3 +623,75 @@ pub(super) fn formed_log(source: &Source, group: u32) -> Result<u32, Unread> {
 mod rebuild;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod announce_tests {
+    use ourios_core::record::{BodyKind, IngestPosition, MinedRecord};
+    use ourios_core::tenant::TenantId;
+    use ourios_semconv as semconv;
+    use tokio::sync::mpsc;
+
+    use super::stored_files;
+    use crate::replicated::raft::telemetry::storage_tests::events;
+
+    fn at(seq: u64) -> MinedRecord {
+        MinedRecord {
+            tenant_id: TenantId::new("acme"),
+            template_id: 1,
+            template_version: 1,
+            severity_number: 9,
+            severity_text: None,
+            scope_name: None,
+            scope_version: None,
+            scope_attributes: Vec::new(),
+            resource_schema_url: None,
+            scope_schema_url: None,
+            time_unix_nano: 1,
+            observed_time_unix_nano: None,
+            attributes: Vec::new(),
+            dropped_attributes_count: 0,
+            resource_attributes: Vec::new(),
+            trace_id: None,
+            span_id: None,
+            flags: 0,
+            event_name: None,
+            body_kind: BodyKind::String,
+            params: Vec::new(),
+            separators: Vec::new(),
+            body: Some("line".to_owned()),
+            confidence: 0.0,
+            lossy_flag: true,
+            ingest_position: Some(IngestPosition {
+                group: 9,
+                seq,
+                index: 0,
+            }),
+        }
+    }
+
+    /// A file the full queue cannot take is dropped, not waited for, and
+    /// named once by `ourios.wal.replication.published_entry.dropped` with
+    /// its group; what the queue took is unchanged.
+    #[test]
+    fn a_file_the_full_queue_cannot_take_is_dropped_and_reported() {
+        let (announced, mut files) = mpsc::channel(1);
+        let observer = stored_files(9, 3, announced);
+
+        let logged = events(|| {
+            observer("data/tenant_id=acme/a.parquet", &[at(5)]);
+            observer("data/tenant_id=acme/b.parquet", &[at(6)]);
+        });
+
+        let taken = files.try_recv().expect("the first file is queued");
+        assert_eq!(taken.key, "data/tenant_id=acme/a.parquet");
+        assert!(files.try_recv().is_err(), "the second was dropped");
+        let dropped: Vec<_> = logged
+            .iter()
+            .filter(|(name, _)| {
+                name == semconv::EVENT_OURIOS_WAL_REPLICATION_PUBLISHED_ENTRY_DROPPED
+            })
+            .map(|(_, fields)| fields.clone())
+            .collect();
+        assert_eq!(dropped, [vec!["ourios.wal.group=3".to_owned()]]);
+    }
+}

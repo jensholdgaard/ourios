@@ -422,9 +422,10 @@ fn a_published_entry_below_the_cut_is_ignored() {
     assert!(kept.published_keys(9, &tenant).is_empty());
 }
 
-/// `entries` kept with each row's `gen_ai.conversation.id` set: `c-1` at
-/// even record indexes, `c-2` at odd ones, so every tenant's batches hold
-/// both; and every `acme` row, so tagged, in log order.
+/// `entries` kept with each row's `gen_ai.conversation.id` log attribute
+/// and `conversation.id` resource attribute set: `c-1` at even record
+/// indexes, `c-2` at odd ones, so every tenant's batches hold both; and
+/// every `acme` row, so tagged, in log order.
 fn conversations(entries: &[GroupEntry]) -> (Kept, Vec<MinedRow>) {
     use ourios_core::otlp::any_value::Value;
     use ourios_core::otlp::{AnyValue, KeyValue};
@@ -438,13 +439,15 @@ fn conversations(entries: &[GroupEntry]) -> (Kept, Vec<MinedRow>) {
             } else {
                 "c-2"
             };
-            row.record.attributes.push(KeyValue {
-                key: "gen_ai.conversation.id".to_owned(),
+            let tag = |key: &str| KeyValue {
+                key: key.to_owned(),
                 value: Some(AnyValue {
                     value: Some(Value::StringValue(id.to_owned())),
                 }),
                 ..KeyValue::default()
-            });
+            };
+            row.record.attributes.push(tag("gen_ai.conversation.id"));
+            row.record.resource_attributes.push(tag("conversation.id"));
             if row.record.tenant_id == acme() {
                 acme_rows.push(row.clone());
             }
@@ -531,4 +534,27 @@ fn a_later_entry_of_a_request_moves_its_cutoff() {
     assert_eq!(kept.page(&scan(&acme(), 0, 12), usize::MAX).rows, below(6));
     kept.erase(10, &erasure("acme", column, "c-1", 1));
     assert_eq!(kept.page(&scan(&acme(), 0, 12), usize::MAX).rows, below(10));
+}
+
+/// A `resource.<key>` erasure reads the resource attributes: it hides the
+/// rows whose resource value matches below its position, and keeps the
+/// other value's.
+#[test]
+fn a_resource_column_erasure_hides_its_rows() {
+    let (mut kept, rows) = conversations(&entries(10));
+
+    kept.erase(8, &erasure("acme", "resource.conversation.id", "c-2", 1));
+
+    let served: Vec<MinedRow> = rows
+        .iter()
+        .filter(|row| !(conversation(row) == "c-2" && row.position.seq < 8))
+        .cloned()
+        .collect();
+    assert!(served.len() < rows.len(), "the erasure matches some rows");
+    assert!(
+        served
+            .iter()
+            .any(|row| conversation(row) == "c-1" && row.position.seq < 8)
+    );
+    assert_eq!(kept.page(&scan(&acme(), 0, 12), usize::MAX).rows, served);
 }

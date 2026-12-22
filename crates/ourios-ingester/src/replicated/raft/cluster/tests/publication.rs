@@ -326,6 +326,102 @@ pub(super) async fn mining_group_over(
     (cluster, stores, last, (leader, targets), mined)
 }
 
+/// The published entries the leader's log holds, as they stand.
+fn published_entries(cluster: &Cluster, leader: usize) -> Vec<ourios_wal::Published> {
+    use super::super::super::mining::GroupLogRead as _;
+    use openraft::async_runtime::WatchReceiver as _;
+    let log = cluster.node(leader).host.log(GROUP).expect("hosted");
+    let committed = cluster
+        .node(leader)
+        .raft(GROUP)
+        .metrics()
+        .borrow_watched()
+        .last_log_index
+        .unwrap_or(0);
+    (1..=committed)
+        .filter_map(|index| log.entry(index))
+        .filter_map(|entry| match entry.payload {
+            openraft::EntryPayload::Normal(GroupEntry::Control(Control::Published(p))) => Some(p),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Each stored data file's key with the runs it holds under [`LOG`].
+fn stored_runs(store: &Store) -> BTreeMap<String, Vec<ourios_wal::PublishedRun>> {
+    store
+        .list_blocking(Some("data"))
+        .expect("list")
+        .into_iter()
+        .filter(|key| key.ends_with(".parquet"))
+        .map(|key| {
+            let bytes = store.get_blocking(&key).expect("get");
+            let rows = Reader::open_bytes(bytes.into())
+                .expect("open")
+                .read_all()
+                .expect("read");
+            let runs = super::super::super::announcing::runs_of(LOG, &rows);
+            (key, runs)
+        })
+        .collect()
+}
+
+/// RFC 0065 §6.7: after each file it stores, the flusher proposes
+/// published entries naming the file's key and the positions it holds,
+/// leaving out those a checkpoint already passed, and the leader appends
+/// them. Entries are gathered as the leader's log holds them, since a
+/// checkpoint can purge them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_flusher_announces_each_file_it_stores() {
+    let (cluster, stores, _, (leader, _), _) = mining_group().await;
+    let flusher = *cluster.id(3).uuid().as_bytes();
+    let sm = cluster
+        .node(leader)
+        .host
+        .state_machine(GROUP)
+        .expect("hosted");
+
+    let mut announced: BTreeMap<String, Vec<ourios_wal::PublishedRun>> = BTreeMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let files = loop {
+        for entry in published_entries(&cluster, leader) {
+            assert_eq!(entry.proposer, flusher);
+            let runs = announced.entry(entry.key).or_default();
+            runs.extend(entry.runs);
+            runs.sort_unstable();
+            runs.dedup();
+        }
+        let held_now = stored_runs(&stores[0]);
+        let cut = sm.checkpoints().borrow().map_or(0, |cut| cut.index);
+        let covered = |(key, runs): (&String, &Vec<ourios_wal::PublishedRun>)| {
+            let named = announced.get(key);
+            runs.iter()
+                .all(|run| run.seq <= cut || named.is_some_and(|named| named.contains(run)))
+        };
+        if !held_now.is_empty() && held_now.iter().all(covered) {
+            break held_now;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stored {held_now:?}, announced {announced:?}, cut {cut}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    assert!(
+        !announced.is_empty(),
+        "files are announced before the first checkpoint covers them"
+    );
+    for (key, runs) in &announced {
+        let held = files.get(key).expect("an announced key is stored");
+        assert!(
+            runs.iter().all(|run| held.contains(run)),
+            "{key}: {runs:?} not in {held:?}"
+        );
+    }
+    cluster.shutdown().await;
+}
+
 /// The `bundle.bin` keys `store` holds for [`LOG`].
 fn bundles(store: &Store) -> Vec<String> {
     let keys = store

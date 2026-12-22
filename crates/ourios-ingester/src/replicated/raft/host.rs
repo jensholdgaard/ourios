@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
+use super::announcing::{self, Announcing};
 use super::checkpointer::Checkpointer;
 use super::flushing::{self, Current, Flushing, Need, Publishing, Source};
 use super::gate::SyncGate;
@@ -184,6 +185,9 @@ impl Launch<'_> {
                 refused: Arc::default(),
             };
             let reporting = Reporting::new(proposing.clone());
+            let (stored, files) = mpsc::channel(announcing::PENDING);
+            // Ends once `Flushing`, the sender, is dropped with the group.
+            tokio::spawn(Announcing::new(proposing.clone(), reporting.latest()).run(files));
             let checkpointer = Checkpointer::new(
                 group,
                 publishing.barrier(),
@@ -191,8 +195,9 @@ impl Launch<'_> {
                 self.meters.checkpoints(),
             )
             .proposing(proposing);
-            let flushing =
-                Flushing::new(self.spec.id, group, source, log).with_replays(self.meters.replays());
+            let flushing = Flushing::new(self.spec.id, group, source, log)
+                .with_replays(self.meters.replays())
+                .announcing(stored);
             Some((flushing, publishing.sweep(), (checkpointer, reporting)))
         });
         let restoring = publishing

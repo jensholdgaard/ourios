@@ -6,6 +6,7 @@
 //! at least once per flusher patience; one report at a time, and only
 //! while it is the flusher.
 
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
@@ -47,7 +48,15 @@ pub(super) struct Reporting {
     /// naming reports at once.
     sent: Option<Seen>,
     running: Option<JoinHandle<()>>,
+    /// The report the flusher's state calls for now, entry aside, which a
+    /// published entry is proposed with (§6.7); `None` while not the
+    /// flusher or before its miner followed an entry.
+    latest: Latest,
 }
+
+/// The flusher's current report, shared with what proposes its published
+/// entries.
+pub(super) type Latest = Arc<Mutex<Option<Report>>>;
 
 impl Reporting {
     pub(super) fn new(proposing: Proposing) -> Self {
@@ -55,7 +64,13 @@ impl Reporting {
             proposing,
             sent: None,
             running: None,
+            latest: Latest::default(),
         }
+    }
+
+    /// The flusher's current report, as each step leaves it.
+    pub(super) fn latest(&self) -> Latest {
+        Arc::clone(&self.latest)
     }
 
     /// How often it reports at least.
@@ -68,8 +83,16 @@ impl Reporting {
     pub(super) fn maybe(&mut self, miner: &GroupMiner, forced: bool) {
         if !self.proposing.named() {
             self.sent = None;
+            *self.latest.lock().unwrap_or_else(PoisonError::into_inner) = None;
             return;
         }
+        *self.latest.lock().unwrap_or_else(PoisonError::into_inner) =
+            miner.followed().map(|followed| Report {
+                proposer: self.proposing.replica(),
+                mined: Some(followed),
+                unstarted: u32::try_from(miner.blocks().remaining()).unwrap_or(u32::MAX),
+                entry: None,
+            });
         if self
             .running
             .as_ref()

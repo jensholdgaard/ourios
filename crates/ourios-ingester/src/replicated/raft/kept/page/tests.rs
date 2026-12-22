@@ -422,9 +422,9 @@ fn a_published_entry_below_the_cut_is_ignored() {
     assert!(kept.published_keys(9, &tenant).is_empty());
 }
 
-/// `entries` kept with each row's `gen_ai.conversation.id` set: `c-1` in
-/// batches at odd log indexes, `c-2` at even ones; and every `acme` row,
-/// so tagged, in log order.
+/// `entries` kept with each row's `gen_ai.conversation.id` set: `c-1` at
+/// even record indexes, `c-2` at odd ones, so every tenant's batches hold
+/// both; and every `acme` row, so tagged, in log order.
 fn conversations(entries: &[GroupEntry]) -> (Kept, Vec<MinedRow>) {
     use ourios_core::otlp::any_value::Value;
     use ourios_core::otlp::{AnyValue, KeyValue};
@@ -433,7 +433,7 @@ fn conversations(entries: &[GroupEntry]) -> (Kept, Vec<MinedRow>) {
     let mut acme_rows = Vec::new();
     for (index, mut out) in log {
         for row in &mut out.rows {
-            let id = if row.position.seq % 2 == 1 {
+            let id = if row.position.index % 2 == 0 {
                 "c-1"
             } else {
                 "c-2"
@@ -494,7 +494,24 @@ fn an_erasure_hides_its_conversations_rows_below_its_position() {
         served.iter().any(|row| conversation(row) == "c-1"),
         "a c-1 row at or above the entry stays"
     );
+    assert!(
+        served
+            .iter()
+            .any(|row| conversation(row) == "c-2" && row.position.seq < 8),
+        "acme's c-2 rows below the entry stay, though globex erased c-2 and a \
+         resource column named it"
+    );
     assert_eq!(kept.page(&scan(&tenant, 0, 12), usize::MAX).rows, served);
+    let before: Vec<MinedRow> = served
+        .iter()
+        .filter(|row| row.position.seq <= 6)
+        .cloned()
+        .collect();
+    assert_eq!(
+        kept.page(&scan(&tenant, 0, 6), usize::MAX).rows,
+        before,
+        "a read whose read point predates the entry is erased too"
+    );
 }
 
 /// A later entry of the same request moves its cutoff; a replayed entry

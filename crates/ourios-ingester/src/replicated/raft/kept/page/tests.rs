@@ -421,3 +421,140 @@ fn a_published_entry_below_the_cut_is_ignored() {
 
     assert!(kept.published_keys(9, &tenant).is_empty());
 }
+
+/// `entries` kept with each row's `gen_ai.conversation.id` log attribute
+/// and `conversation.id` resource attribute set: `c-1` at even record
+/// indexes, `c-2` at odd ones, so every tenant's batches hold both; and
+/// every `acme` row, so tagged, in log order.
+fn conversations(entries: &[GroupEntry]) -> (Kept, Vec<MinedRow>) {
+    use ourios_core::otlp::any_value::Value;
+    use ourios_core::otlp::{AnyValue, KeyValue};
+    let (_, _, log) = mined(entries, 0);
+    let mut kept = Kept::new(UNBOUNDED);
+    let mut acme_rows = Vec::new();
+    for (index, mut out) in log {
+        for row in &mut out.rows {
+            let id = if row.position.index % 2 == 0 {
+                "c-1"
+            } else {
+                "c-2"
+            };
+            let tag = |key: &str| KeyValue {
+                key: key.to_owned(),
+                value: Some(AnyValue {
+                    value: Some(Value::StringValue(id.to_owned())),
+                }),
+                ..KeyValue::default()
+            };
+            row.record.attributes.push(tag("gen_ai.conversation.id"));
+            row.record.resource_attributes.push(tag("conversation.id"));
+            if row.record.tenant_id == acme() {
+                acme_rows.push(row.clone());
+            }
+        }
+        kept.keep(index, out);
+    }
+    (kept, acme_rows)
+}
+
+fn erasure(tenant: &str, column: &str, value: &str, request: u64) -> ourios_wal::Erasure {
+    ourios_wal::Erasure {
+        request,
+        tenant: tenant.to_owned(),
+        column: column.to_owned(),
+        value: value.to_owned(),
+    }
+}
+
+fn conversation(row: &MinedRow) -> &str {
+    ourios_parquet::promoted::project_string_value(&row.record.attributes, "gen_ai.conversation.id")
+        .unwrap_or_default()
+}
+
+/// RFC 0065 §6.7: a replica that applied an erasure entry serves none of
+/// the matching rows below the entry's position, to any read; rows at or
+/// above it, and every other conversation, tenant or column, are served.
+#[test]
+fn an_erasure_hides_its_conversations_rows_below_its_position() {
+    let (mut kept, rows) = conversations(&entries(10));
+    let tenant = acme();
+    let column = "attr.gen_ai.conversation.id";
+
+    kept.erase(8, &erasure("acme", column, "c-1", 1));
+    kept.erase(8, &erasure("globex", column, "c-2", 1));
+    kept.erase(
+        8,
+        &erasure("acme", "resource.gen_ai.conversation.id", "c-2", 1),
+    );
+
+    let served: Vec<MinedRow> = rows
+        .iter()
+        .filter(|row| !(conversation(row) == "c-1" && row.position.seq < 8))
+        .cloned()
+        .collect();
+    assert!(served.len() < rows.len(), "the erasure matches some rows");
+    assert!(
+        served.iter().any(|row| conversation(row) == "c-1"),
+        "a c-1 row at or above the entry stays"
+    );
+    assert!(
+        served
+            .iter()
+            .any(|row| conversation(row) == "c-2" && row.position.seq < 8),
+        "acme's c-2 rows below the entry stay, though globex erased c-2 and a \
+         resource column named it"
+    );
+    assert_eq!(kept.page(&scan(&tenant, 0, 12), usize::MAX).rows, served);
+    let before: Vec<MinedRow> = served
+        .iter()
+        .filter(|row| row.position.seq <= 6)
+        .cloned()
+        .collect();
+    assert_eq!(
+        kept.page(&scan(&tenant, 0, 6), usize::MAX).rows,
+        before,
+        "a read whose read point predates the entry is erased too"
+    );
+}
+
+/// A later entry of the same request moves its cutoff; a replayed entry
+/// at or below the cut hides nothing (its rows are already in the store).
+#[test]
+fn a_later_entry_of_a_request_moves_its_cutoff() {
+    let (mut kept, rows) = conversations(&entries(10));
+    let column = "attr.gen_ai.conversation.id";
+    let below = |cutoff: u64| -> Vec<MinedRow> {
+        rows.iter()
+            .filter(|row| !(conversation(row) == "c-1" && row.position.seq < cutoff))
+            .cloned()
+            .collect()
+    };
+
+    kept.erase(6, &erasure("acme", column, "c-1", 1));
+    assert_eq!(kept.page(&scan(&acme(), 0, 12), usize::MAX).rows, below(6));
+    kept.erase(10, &erasure("acme", column, "c-1", 1));
+    assert_eq!(kept.page(&scan(&acme(), 0, 12), usize::MAX).rows, below(10));
+}
+
+/// A `resource.<key>` erasure reads the resource attributes: it hides the
+/// rows whose resource value matches below its position, and keeps the
+/// other value's.
+#[test]
+fn a_resource_column_erasure_hides_its_rows() {
+    let (mut kept, rows) = conversations(&entries(10));
+
+    kept.erase(8, &erasure("acme", "resource.conversation.id", "c-2", 1));
+
+    let served: Vec<MinedRow> = rows
+        .iter()
+        .filter(|row| !(conversation(row) == "c-2" && row.position.seq < 8))
+        .cloned()
+        .collect();
+    assert!(served.len() < rows.len(), "the erasure matches some rows");
+    assert!(
+        served
+            .iter()
+            .any(|row| conversation(row) == "c-1" && row.position.seq < 8)
+    );
+    assert_eq!(kept.page(&scan(&acme(), 0, 12), usize::MAX).rows, served);
+}

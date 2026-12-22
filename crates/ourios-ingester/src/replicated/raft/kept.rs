@@ -15,8 +15,9 @@ use std::collections::VecDeque;
 
 use ourios_core::audit::{AuditEvent, AuditPayload, TemplateChange};
 use ourios_core::tenant::TenantId;
-use ourios_wal::Published;
+use ourios_wal::{Erasure, Published};
 
+use self::erased::Erasures;
 use self::published::PublishedFiles;
 
 use super::mining::{Mined, MinedRow};
@@ -70,6 +71,8 @@ pub struct Kept {
     replayed: u64,
     dropped: Dropped,
     published: PublishedFiles,
+    /// The erasure entries applied above the cut, by request.
+    erased: Erasures,
 }
 
 impl Default for Kept {
@@ -92,6 +95,7 @@ impl Kept {
             replayed: 0,
             dropped: Dropped::default(),
             published: PublishedFiles::default(),
+            erased: Erasures::default(),
         }
     }
 
@@ -125,6 +129,7 @@ impl Kept {
         self.cut = self.cut.max(cut);
         self.drop_through(cut);
         self.published.retire(cut);
+        self.erased.retire(cut);
     }
 
     /// Drop everything at or below `through`, which a replay has published,
@@ -156,6 +161,21 @@ impl Kept {
         if published.highest_seq() > self.cut {
             self.published.record(at, published);
         }
+    }
+
+    /// Record the erasure entry applied at log index `at` (RFC 0065
+    /// §6.7): no read is served a row it matches below `at`.
+    pub fn erase(&mut self, at: u64, erasure: &Erasure) {
+        // Every row below the cut is in the store: a replay after a
+        // restore brings back no cutoff the checkpoint already passed.
+        if at > self.cut {
+            self.erased.record(at, erasure);
+        }
+    }
+
+    /// Whether an applied erasure entry hides `row` (RFC 0065 §6.7).
+    pub(super) fn erases(&self, row: &MinedRow) -> bool {
+        self.erased.hides(row)
     }
 
     /// The keys of `tenant`'s files a read at `read` is told to list
@@ -268,6 +288,7 @@ fn audit_bytes(event: &AuditEvent) -> usize {
     96 + triggering_line_sample.as_ref().map_or(0, String::len) + templates
 }
 
+mod erased;
 mod page;
 mod published;
 

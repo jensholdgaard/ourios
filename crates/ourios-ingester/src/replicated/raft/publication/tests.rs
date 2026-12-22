@@ -283,3 +283,74 @@ fn a_full_flush_makes_its_quarantine_events_durable() {
     let buffered = stores.publication.coordinator.audit().buffered_events();
     assert_eq!(buffered, 0, "the quarantine event is durable");
 }
+
+/// `log` with each row's `gen_ai.conversation.id` set: `c-1` at even
+/// record indexes, `c-2` at odd ones.
+fn conversations(log: &mut [(u64, super::super::mining::Mined)]) {
+    use ourios_core::otlp::any_value::Value;
+    use ourios_core::otlp::{AnyValue, KeyValue};
+    for (_, mined) in log.iter_mut() {
+        for row in &mut mined.rows {
+            let id = if row.position.index % 2 == 0 {
+                "c-1"
+            } else {
+                "c-2"
+            };
+            row.record.attributes.push(KeyValue {
+                key: "gen_ai.conversation.id".to_owned(),
+                value: Some(AnyValue {
+                    value: Some(Value::StringValue(id.to_owned())),
+                }),
+                ..KeyValue::default()
+            });
+        }
+    }
+}
+
+/// RFC 0065 §6.7: once the flusher has applied an erasure entry, it writes
+/// none of the matching rows below its position to a file it publishes
+/// afterwards: neither those already buffered nor those handed over again.
+#[test]
+fn an_applied_erasure_keeps_its_rows_out_of_later_files() {
+    let stores = stores();
+    let mut log = mined_log(&entries(10));
+    conversations(&mut log);
+    let mut kept = kept_of(&log);
+    stores.publication.publish_kept(&kept);
+
+    kept.erase(
+        8,
+        &ourios_wal::Erasure {
+            request: 1,
+            tenant: "acme".to_owned(),
+            column: "attr.gen_ai.conversation.id".to_owned(),
+            value: "c-1".to_owned(),
+        },
+    );
+    stores.publication.erase(kept.erasures());
+    stores.publication.publish_kept(&kept);
+    assert!(stores.publication.flush_all());
+
+    let records = published(&stores.data);
+    let erased = |record: &MinedRecord| {
+        record.tenant_id.as_str() == "acme"
+            && ourios_parquet::promoted::project_string_value(
+                &record.attributes,
+                "gen_ai.conversation.id",
+            ) == Some("c-1")
+            && record
+                .ingest_position
+                .is_some_and(|position| position.seq < 8)
+    };
+    assert!(!records.is_empty());
+    assert!(
+        !records.iter().any(erased),
+        "no erased row reaches a file published after the entry applied"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|record| record.tenant_id.as_str() == "globex"),
+        "another tenant's rows are published"
+    );
+}

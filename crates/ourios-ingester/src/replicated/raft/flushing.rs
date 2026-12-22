@@ -326,6 +326,9 @@ impl Flushing {
     /// the step's output, is held; it does no I/O, so whoever holds `kept`
     /// is not kept waiting on the store.
     pub fn plan(&mut self, assigned: Option<NodeId>, kept: &Kept) -> Need {
+        if let Some(publication) = &self.publication {
+            publication.erase(kept.erasures());
+        }
         if let Some(assigned) = assigned {
             self.named = assigned == self.replica;
         }

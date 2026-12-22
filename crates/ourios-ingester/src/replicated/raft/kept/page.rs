@@ -85,7 +85,8 @@ impl Kept {
             .filter(|row| {
                 let at = (row.position.seq, row.position.index);
                 !self.published.hides(at, scan.read)
-            });
+            })
+            .filter(|row| !self.erases(row));
         for row in selected {
             let size = estimate_bytes(&row.record);
             if !rows.is_empty() && bytes.saturating_add(size) > budget {

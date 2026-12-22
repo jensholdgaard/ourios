@@ -534,6 +534,34 @@ impl ParquetRecordSink {
     /// Remove `key`'s (empty) buffer entry and release its byte
     /// accounting — the flush-success bookkeeping minus the flush
     /// counters (nothing was published).
+    /// [`SharedParquetSink::drop_matching`] under the sink's lock.
+    fn drop_matching(&mut self, erased: &dyn Fn(&MinedRecord) -> bool) -> usize {
+        let mut dropped = 0;
+        let mut emptied = Vec::new();
+        for (key, buf) in &mut self.buffers {
+            let mut released = 0usize;
+            buf.records.retain(|record| {
+                let erase = erased(record);
+                if erase {
+                    released = released.saturating_add(estimate_bytes(record));
+                    dropped += 1;
+                }
+                !erase
+            });
+            buf.est_bytes = buf.est_bytes.saturating_sub(released);
+            self.total_bytes = self.total_bytes.saturating_sub(released);
+            self.metrics
+                .add_buffered(-i64::try_from(released).unwrap_or(i64::MAX));
+            if buf.records.is_empty() {
+                emptied.push(key.clone());
+            }
+        }
+        for key in emptied {
+            self.drop_emptied_buffer(&key);
+        }
+        dropped
+    }
+
     fn drop_emptied_buffer(&mut self, key: &PartitionKey) {
         if let Some(buf) = self.buffers.remove(key) {
             debug_assert!(buf.records.is_empty(), "only for emptied buffers");
@@ -1441,6 +1469,14 @@ impl SharedParquetSink {
     pub fn purge_held(&self) {
         self.lock().purge_held();
     }
+
+    /// Drop every buffered record `erased` matches, releasing its bytes:
+    /// an erasure the replicated WAL's flusher has applied keeps its rows
+    /// out of every file it publishes afterwards (RFC 0065 §6.7). How many
+    /// it dropped.
+    pub fn drop_matching(&self, erased: impl Fn(&MinedRecord) -> bool) -> usize {
+        self.lock().drop_matching(&erased)
+    }
 }
 
 impl RecordSink for SharedParquetSink {
@@ -1635,6 +1671,29 @@ mod tests {
             store.get_blocking(object).is_ok(),
             "{object} is in the store"
         );
+    }
+
+    /// `drop_matching` takes exactly the matching records out of the
+    /// buffers, with their bytes, and leaves every other one to publish.
+    #[test]
+    fn drop_matching_releases_the_matching_records_and_their_bytes() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let handle = SharedParquetSink::new(ParquetRecordSink::new(
+            Store::local(dir.path()).expect("local store"),
+            never_flush(),
+        ));
+        let kept = rec("keep");
+        let (erased_a, erased_b) = (rec("erase"), rec("erase"));
+        let kept_bytes = estimate_bytes(&kept);
+        for record in [erased_a, kept.clone(), erased_b] {
+            handle.clone().emit(record);
+        }
+
+        let dropped = handle.drop_matching(|record| record.tenant_id.as_str() == "erase");
+
+        assert_eq!(dropped, 2);
+        assert_eq!(handle.buffered_records(), 1);
+        assert_eq!(handle.buffered_bytes(), kept_bytes);
     }
 
     #[test]

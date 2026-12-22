@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use ourios_core::record::MinedRecord;
 use ourios_parquet::promoted::{ATTR_PREFIX, RESOURCE_PREFIX, project_string_value};
 use ourios_wal::Erasure;
 
@@ -40,16 +41,17 @@ impl Column {
             })
     }
 
-    fn value<'a>(&self, row: &'a MinedRow) -> Option<&'a str> {
+    fn value<'a>(&self, record: &'a MinedRecord) -> Option<&'a str> {
         match self {
-            Self::Attribute(key) => project_string_value(&row.record.attributes, key),
-            Self::Resource(key) => project_string_value(&row.record.resource_attributes, key),
+            Self::Attribute(key) => project_string_value(&record.attributes, key),
+            Self::Resource(key) => project_string_value(&record.resource_attributes, key),
         }
     }
 }
 
-#[derive(Debug, Default)]
-pub(super) struct Erasures {
+/// The applied erasure entries, by tenant and request.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(in crate::replicated::raft) struct Erasures {
     /// Each tenant's requests with the cutoff of each: the latest entry's
     /// log index.
     by_tenant: BTreeMap<String, BTreeMap<Predicate, u64>>,
@@ -78,15 +80,25 @@ impl Erasures {
 
     /// Whether a request of `row`'s tenant whose cutoff is above the row's
     /// batch matches it.
-    pub(super) fn hides(&self, row: &MinedRow) -> bool {
+    pub(in crate::replicated::raft) fn hides(&self, row: &MinedRow) -> bool {
+        self.matches(&row.record, row.position.seq)
+    }
+
+    /// Whether a request of `record`'s tenant whose cutoff is above `seq`,
+    /// the log index of the batch it was mined from, matches it.
+    pub(in crate::replicated::raft) fn matches(&self, record: &MinedRecord, seq: u64) -> bool {
         self.by_tenant
-            .get(row.record.tenant_id.as_str())
+            .get(record.tenant_id.as_str())
             .is_some_and(|requests| {
                 requests.iter().any(|(predicate, &cutoff)| {
-                    row.position.seq < cutoff
-                        && predicate.column.value(row) == Some(predicate.value.as_str())
+                    seq < cutoff && predicate.column.value(record) == Some(predicate.value.as_str())
                 })
             })
+    }
+
+    /// Whether no request is in force.
+    pub(in crate::replicated::raft) fn is_empty(&self) -> bool {
+        self.by_tenant.is_empty()
     }
 
     /// Forget each request whose cutoff a checkpoint at `cut` reaches:

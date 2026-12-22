@@ -22,7 +22,7 @@ use ourios_core::audit::{AuditEvent, AuditSink as _};
 use ourios_core::record::{IngestPosition, MinedRecord};
 use ourios_core::sync::lock_recover;
 
-use super::kept::Kept;
+use super::kept::{Erasures, Kept};
 use super::mining::MinedRow;
 use crate::audit_sink::SharedParquetAuditSink;
 use crate::publish::PublishCoordinator;
@@ -44,6 +44,9 @@ pub struct Publication {
     /// How many times it was discarded: what was buffered before a discard
     /// is no longer here to flush.
     discards: AtomicU64,
+    /// The erasure entries the replica applied, whose matching rows no
+    /// file written from now on holds (RFC 0065 §6.7).
+    erased: Mutex<Erasures>,
 }
 
 impl Publication {
@@ -69,6 +72,7 @@ impl Publication {
             handoff: Mutex::new(true),
             writing: Mutex::new(()),
             discards: AtomicU64::new(0),
+            erased: Mutex::default(),
         }
     }
 
@@ -112,8 +116,30 @@ impl Publication {
         for event in audit {
             events.emit(event.clone());
         }
+        let erased = lock_recover(&self.erased);
         for row in rows {
-            self.coordinator.emit_published(self.stamped(row));
+            if !erased.hides(row) {
+                self.coordinator.emit_published(self.stamped(row));
+            }
+        }
+    }
+
+    /// Keep the rows `current`, the erasure entries the replica applied,
+    /// match out of every file published from now on (RFC 0065 §6.7).
+    pub(in crate::replicated::raft) fn erase(&self, current: &Erasures) {
+        // Under the handoff, so no step hands rows over between the two.
+        let _handoff = lock_recover(&self.handoff);
+        let mut erased = lock_recover(&self.erased);
+        if *erased == *current {
+            return;
+        }
+        current.clone_into(&mut erased);
+        if !erased.is_empty() {
+            self.coordinator.record().drop_matching(|record| {
+                record
+                    .ingest_position
+                    .is_some_and(|position| erased.matches(record, position.seq))
+            });
         }
     }
 

@@ -79,8 +79,8 @@ futures-util = { version = "0.3", default-features = false }
 # publisher legs hold a PUT there, and template_ids_crash_fixture parks its
 # bootstrap scan there. A [[bin]] fixture cannot use dev-dependencies; both
 # are already in the tree via ourios-parquet.
-object_store = { version = "=0.14.2", default-features = false }
-async-trait = "=0.1.92"
+object_store = { version = "=0.14.3", default-features = false }
+async-trait = "=0.1.95"
 # Structured per-connection handshake-failure logs on the TLS listeners.
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 # RFC 0065 §6.9: a peer call's client span hands its OpenTelemetry context
@@ -219,11 +219,11 @@ ourios-wal = { path = "../ourios-wal", features = ["fault-injection"] }
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-manual-roots", "http2"] }
 # RFC 0030 test CAs / leaf certs, minted at test time — no committed
 # key material (the RFC 0029 house rule).
-rcgen = { version = "=0.14.10", default-features = false, features = ["pem", "crypto", "ring"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["pem", "crypto", "ring"] }
 # The RFC0026.2 served-stack arm: serve `LogsServiceServer::with_interceptor`
 # over a local socket and drive it with a real tonic client, so the
 # metadata → interceptor → extension → handler handoff is covered end to end.
-tonic = { version = "=0.14.9", default-features = false, features = ["transport", "router", "channel", "tls-ring", "tls-connect-info"] }
+tonic = { version = "=0.14.11", default-features = false, features = ["transport", "router", "channel", "tls-ring", "tls-connect-info"] }
 tempfile = "=3.27.0"
 # RFC0059.7 (`tests/rfc0059_7_bootstrap_heap.rs`): testing-mode heap profiler
 # as the global allocator, so the bootstrap scan's peak heap is asserted in
@@ -254,11 +254,11 @@ opentelemetry_sdk = { version = "=0.32.1", default-features = false, features = 
 opentelemetry = { version = "=0.32.0", default-features = false, features = ["trace"] }
 # The scoped `registry().with(layer)` subscriber the batch-span test drives
 # ingest under (`WithSubscriber`), so no process-global tracer is installed.
-tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry", "std"] }
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["registry", "std"] }
 # The metrics test collects via the in-memory reader's periodic-export
 # path, which needs a multi-thread runtime; `test-util` gives the RFC0008.8
 # latency test a paused virtual clock for deterministic, jitter-free timing.
-tokio = { version = "=1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "time", "macros", "test-util"] }
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "rt-multi-thread", "time", "macros", "test-util"] }
 # RFC 0052 §3.1's publisher legs hold a PUT at the object-store seam
 # (`Store::wrap_backend`) — the one place the publisher's write waits with
 # no sink lock held. Both are already in the tree via ourios-parquet, as

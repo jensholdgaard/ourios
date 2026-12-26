@@ -107,7 +107,7 @@ http-body = { version = "1", default-features = false }
 [dev-dependencies]
 # RFC 0030 test CAs / leaf certs, minted at test time — no committed
 # key material (the RFC 0029 house rule).
-rcgen = { version = "=0.14.10", default-features = false, features = ["pem", "crypto", "ring"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["pem", "crypto", "ring"] }
 # RFC 0020 env-substitution resolver property tests (config::env_subst): the
 # OTel Config WG vector table + invariants (escape round-trip, non-recursion).
 proptest = "=1.12.0"
@@ -117,15 +117,15 @@ proptest = "=1.12.0"
 # `test-util` pauses the clock for the cadence-task tests.
 tempfile = "=3.27.0"
 prost = { version = "=0.14.6", default-features = false, features = ["std"] }
-tonic = { version = "=0.14.9", default-features = false, features = ["transport", "channel", "gzip", "tls-ring"] }
-tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "time", "process", "test-util"] }
+tonic = { version = "=0.14.11", default-features = false, features = ["transport", "channel", "gzip", "tls-ring"] }
+tokio = { version = "=1.55.0", default-features = false, features = ["io-util", "time", "process", "test-util"] }
 # Drive the querier `Router` in-process (`ServiceExt::oneshot`) for the
 # RFC 0016 handler tests — no socket, no HTTP client (the ingester's pattern).
 tower = { version = "=0.5.3", default-features = false, features = ["util"] }
 # Poll the gRPC `TcpIncoming` and read `SO_KEEPALIVE` off the socket it
 # accepted.
 futures-core = { version = "=0.3.34", default-features = false }
-socket2 = { version = "=0.6.5", default-features = false }
+socket2 = { version = "=0.6.7", default-features = false }
 # In-memory metric exporter for the RFC0016.6 query-metrics test: install a
 # global meter provider and read the exported stream (the ingester pattern).
 ourios-telemetry = { path = "../ourios-telemetry", features = ["testing"] }
@@ -136,13 +136,13 @@ opentelemetry_sdk = { version = "=0.32.1", default-features = false, features = 
 # The `tracing-opentelemetry` layer these tests install is no longer listed
 # here: RFC0039.6 promoted it to `[dependencies]`, which tests can reach too.
 opentelemetry = { version = "=0.32.0", default-features = false, features = ["trace"] }
-tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry", "std"] }
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["registry", "std"] }
 # RFC 0019 server-level S3 integration tests (rfc0019_storage_backend): spin
 # LocalStack (S3-compatible, Apache-2.0) via testcontainers, spawn the server
 # pointed at it through the endpoint override, and assert bucket contents via a
 # `Store::s3`. `#[ignore]`d — run only by the `s3-integration` CI job (Docker +
 # AWS_* env); the default `cargo test` compiles but skips them.
-testcontainers-modules = { version = "=0.15.0", features = ["localstack"] }
+testcontainers-modules = { version = "=0.16.0", features = ["localstack"] }
 # RFC 0029 §5 served arms: a loopback fixture issuer (axum, already a lib
 # dep) plus ES256 minting — the same runtime-generated-key policy as the
 # ourios-core fixture (no committed private keys).

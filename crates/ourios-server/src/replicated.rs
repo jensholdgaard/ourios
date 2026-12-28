@@ -7,6 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use ourios_ingester::compactor::{ErasureRequest, SharedErasureFence};
+use ourios_ingester::replicated::erase_fence;
 use ourios_ingester::replicated::layout::VotingLayout;
 use ourios_ingester::replicated::node::{Background, NodeStart};
 use ourios_ingester::replicated::raft::flushing::Publishing;
@@ -14,8 +16,10 @@ use ourios_ingester::replicated::raft::host::{GroupMined, HostRole};
 use ourios_ingester::replicated::raft::kept::Bounds;
 use ourios_ingester::replicated::raft::learners::TailPool;
 use ourios_ingester::replicated::raft::transport::Peers;
+use ourios_ingester::replicated::write::COMMIT_TIMEOUT;
 use ourios_ingester::template_ids::ScanOptions;
-use ourios_server::config::wal::{NodeRole, Peer, ReplicatedWal};
+use ourios_parquet::Store;
+use ourios_server::config::wal::{CompactionWal, NodeRole, Peer, ReplicatedWal};
 use ourios_serving::tls::TlsSettings;
 use tokio::sync::mpsc;
 
@@ -24,6 +28,9 @@ use crate::receiver::ReceiverConfig;
 /// How long a start holding no Raft state waits between passes of the
 /// bootstrap lock.
 const LOCK_RETRY: Duration = Duration::from_secs(1);
+
+/// The config key of the receiver's peer certificate.
+const RECEIVER_TLS: &str = "receiver.wal.replicated.tls";
 
 /// How many groups' mined output a tail replica holds before its miners
 /// wait for it to be taken.
@@ -81,7 +88,7 @@ pub(crate) fn plan(
             &publishing((&layout, groups.get()), config),
         ),
     };
-    let pool = peer_pool(peers.iter().chain(tail_peers), tls)?;
+    let pool = peer_pool(peers.iter().chain(tail_peers), tls, RECEIVER_TLS)?;
     let start = NodeStart {
         node_id: node_id.clone(),
         wal: config.wal.clone(),
@@ -154,15 +161,17 @@ fn tail(node_id: &str, placed: &BTreeMap<u32, Vec<String>>, publishing: &Publish
     }
 }
 
-/// The mutual-TLS pool reaching every peer, voter and tail, at its address.
+/// The mutual-TLS pool reaching each of `peers` at its address, with the
+/// certificate of the `tls` block at config key `key`.
 fn peer_pool<'a>(
     peers: impl Iterator<Item = &'a Peer>,
     tls: &TlsSettings,
+    key: &str,
 ) -> Result<Peers, String> {
     let addresses = peers.map(|peer| (peer.id.clone(), format!("{}:{}", peer.host, peer.port)));
     Peers::mutual_tls(tls)
         .map(|pool| pool.with_addresses(addresses))
-        .map_err(|e| format!("receiver.wal.replicated.tls: {e}"))
+        .map_err(|e| format!("{key}: {e}"))
 }
 
 /// How a tail replica named its group's flusher publishes: to the data
@@ -186,6 +195,32 @@ fn publishing((layout, groups): (&VotingLayout, u32), config: &ReceiverConfig) -
         audit_ceiling: crate::receiver::AUDIT_SINK_CEILING_EVENTS,
         graph_emitter: config.graph_emitter.clone(),
     }
+}
+
+/// The compactor's erasure fence (RFC 0065 §6.7): with `compaction.wal`,
+/// each erasure's entries are proposed to `wal`'s voters through their
+/// group's leader, naming `column`; without it, [`erase_fence::unconfigured`]
+/// holds erasures back on a store holding a replicated WAL.
+///
+/// # Errors
+///
+/// A client certificate or CA that cannot be loaded, naming
+/// `compaction.wal.tls`, or no Tokio runtime to run the calls on.
+pub(crate) fn erasure_fence(
+    wal: Option<&CompactionWal>,
+    store: Store,
+    column: String,
+) -> Result<SharedErasureFence, String> {
+    let Some(wal) = wal else {
+        return Ok(erase_fence::unconfigured(store));
+    };
+    let peers = peer_pool(wal.peers.iter(), &wal.tls, "compaction.wal.tls")?;
+    let runtime = tokio::runtime::Handle::try_current()
+        .map_err(|e| format!("the compactor's erasure fence needs a Tokio runtime: {e}"))?;
+    let fence = erase_fence::EraseFence::new(peers, store, column, (COMMIT_TIMEOUT, runtime));
+    Ok(Arc::new(move |request: &ErasureRequest| {
+        fence.fence(request)
+    }))
 }
 
 pub(crate) mod serve;

@@ -798,6 +798,20 @@ pub struct CompactionSection {
     pub enabled: Option<String>,
     #[serde(deserialize_with = "scalar_opt")]
     pub interval_secs: Option<String>,
+    /// The replicated WAL's voters (`compaction.wal.*`, RFC 0065 §3.8).
+    pub wal: CompactionWalSection,
+}
+
+/// `compaction.wal.*`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[cfg_attr(test, derive(serde::Serialize))]
+pub struct CompactionWalSection {
+    /// The voters, `id=host:port,…`.
+    #[serde(deserialize_with = "scalar_opt")]
+    pub peers: Option<String>,
+    /// The compactor's client certificate and the CA of the voters.
+    pub tls: TlsSection,
 }
 
 /// Parse configuration-file text into a validated, substituted [`FileConfig`].
@@ -1119,7 +1133,9 @@ impl CompactionSection {
         lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<(), MalformedReference> {
         substitute(&mut self.enabled, lookup)?;
-        substitute(&mut self.interval_secs, lookup)
+        substitute(&mut self.interval_secs, lookup)?;
+        substitute(&mut self.wal.peers, lookup)?;
+        self.wal.tls.substitute(lookup)
     }
 }
 
@@ -2056,6 +2072,14 @@ querier:
 compaction:
   enabled: ${env:L38}
   interval_secs: ${env:L39}
+  wal:
+    peers: ${env:L98}
+    tls:
+      cert_file: ${env:L99}
+      key_file: ${env:L100}
+      client_ca_file: ${env:L101}
+      min_version: ${env:L102}
+      reload_interval_secs: ${env:L103}
 miner:
   upstream_templates: ${env:L40}
   upstream_template_byte_limit: ${env:L41}

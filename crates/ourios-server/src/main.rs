@@ -749,11 +749,36 @@ fn graph_emitter(
     )
 }
 
+/// The compactor's erasure fence (RFC 0065 §6.7), built before any role
+/// listens so a client certificate that cannot load refuses the start
+/// (§3.8). `None` without compaction or the graph: then there is no
+/// erasure to fence.
+fn compactor_erasure_fence(
+    config: &ServerConfig,
+    store: &ourios_parquet::Store,
+    emitter: Option<&ourios_ingester::graph_emitter::GraphEmitter>,
+) -> Result<Option<ourios_ingester::compactor::SharedErasureFence>, String> {
+    match emitter {
+        Some(emitter) if config.compaction_enabled => replicated::erasure_fence(
+            config.compaction_wal.as_ref(),
+            store
+                .clone()
+                .with_caller(ourios_parquet::Caller::Compaction),
+            emitter.conversation_column(),
+        )
+        .map(Some),
+        _ => Ok(None),
+    }
+}
+
 /// The background compactor, when compaction is enabled for this process.
 fn build_compactor(
     config: &ServerConfig,
     store: ourios_parquet::Store,
-    graph_emitter: Option<std::sync::Arc<ourios_ingester::graph_emitter::GraphEmitter>>,
+    (graph_emitter, erasure_fence): (
+        Option<std::sync::Arc<ourios_ingester::graph_emitter::GraphEmitter>>,
+        Option<ourios_ingester::compactor::SharedErasureFence>,
+    ),
 ) -> Option<Compactor> {
     // The compactor sweeps the resolved store (local or S3, RFC 0019 slice 2b),
     // opened in the preflight above so a store failure never leaks a live role,
@@ -774,6 +799,9 @@ fn build_compactor(
         .with_audit_sink(Box::new(ParquetAuditSink::new(audit_store)));
         if let Some(emitter) = graph_emitter {
             compactor = compactor.with_graph_emitter(emitter);
+        }
+        if let Some(fence) = erasure_fence {
+            compactor = compactor.with_erasure_fence(fence);
         }
         Some(compactor)
     } else {
@@ -835,6 +863,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // One resolver, built once, shared by every enabled network role.
     let resolver = auth_resolver(&config).await?;
     let graph_emitter = graph_emitter(&config)?;
+    let erasure_fence = compactor_erasure_fence(&config, &store, graph_emitter.as_deref())?;
 
     let receiver = match start_receiver(
         &config,
@@ -851,7 +880,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let querier = start_querier(&config, resolver.clone()).await?;
 
-    let compactor = build_compactor(&config, store, graph_emitter);
+    let compactor = build_compactor(&config, store, (graph_emitter, erasure_fence));
 
     // Run until SIGINT or SIGTERM (k8s / `nerdctl stop` send SIGTERM). The
     // compaction loop never returns on its own (it sweeps forever, or just

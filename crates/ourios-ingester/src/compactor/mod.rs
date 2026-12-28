@@ -431,6 +431,8 @@ pub type ErasureMatch<'a> = dyn Fn(&MinedRecord, &str) -> bool + 'a;
 /// A [`SweepHooks::erasure_fence`]: hide a request's rows from what serves
 /// them outside the store, or why it could not.
 pub type ErasureFence<'a> = dyn Fn(&ErasureRequest) -> Result<(), String> + 'a;
+/// An [`ErasureFence`] a sweep target carries into each sweep's thread.
+pub type SharedErasureFence = Arc<dyn Fn(&ErasureRequest) -> Result<(), String> + Send + Sync>;
 
 /// [`run_sweep`] under an explicit RFC 0022 promoted attribute set
 /// (§3.4: rewrites re-project with the *current* set), with

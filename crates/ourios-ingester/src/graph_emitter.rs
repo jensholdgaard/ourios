@@ -154,6 +154,16 @@ impl GraphEmitter {
         self.raw_conversation_id(record) == Some(id)
     }
 
+    /// The promoted column conversations are read from, `attr.<key>` or
+    /// `resource.<key>`: what an erasure names (RFC 0065 §6.5).
+    #[must_use]
+    pub fn conversation_column(&self) -> String {
+        match &self.conversation {
+            ColumnKey::Log(key) => format!("{}{key}", promoted::ATTR_PREFIX),
+            ColumnKey::Resource(key) => format!("{}{key}", promoted::RESOURCE_PREFIX),
+        }
+    }
+
     /// The conversation id of `record` as stored, if any.
     fn raw_conversation_id<'a>(&self, record: &'a MinedRecord) -> Option<&'a str> {
         self.conversation.value(record)

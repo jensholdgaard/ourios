@@ -624,3 +624,53 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureEvents {
             .push((event.metadata().name().to_string(), message.0));
     }
 }
+
+/// The emitter names the column it reads conversations from, which the
+/// replicated WAL's erasure entries carry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_emitter_names_its_conversation_column() {
+    let graph = Graph::new().await;
+    assert_eq!(
+        graph.emitter.conversation_column(),
+        "attr.gen_ai.conversation.id"
+    );
+}
+
+/// RFC 0065 §6.7: a sweep target's fence runs before each erasure's rewrite
+/// and once it confirms; a fence that fails leaves the rows and the request
+/// pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_targets_fence_runs_around_each_erasure() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    for (holds, calls_expected) in [(true, 2), (false, 1)] {
+        let graph = Graph::new().await;
+        Rows::of("c-1", "alice", 2).write(&graph.store);
+        Rows::of("c-2", "bob", 1).write(&graph.store);
+        request_erasure(&graph.store, "acme", "c-1").expect("request");
+        let calls = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&calls);
+        let fence: super::SharedErasureFence = Arc::new(move |request: &super::ErasureRequest| {
+            assert_eq!(request.conversation_id, "c-1");
+            counted.fetch_add(1, Ordering::SeqCst);
+            if holds {
+                Ok(())
+            } else {
+                Err("no leader".to_owned())
+            }
+        });
+        let target = graph.target().with_erasure_fence(fence);
+
+        let (result, _, _) = sweep_once(target, Box::new(SharedAuditSink::new())).await;
+        let report = result.expect("sweep");
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            calls_expected,
+            "holds: {holds}"
+        );
+        assert_eq!(report.erasures[0].finished, holds, "holds: {holds}");
+        let erased_rows_left = graph.live_rows().len() < 3;
+        assert_eq!(erased_rows_left, holds, "holds: {holds}");
+    }
+}

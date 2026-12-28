@@ -565,7 +565,10 @@ impl GroupMiner {
         }
         if !matches!(
             event,
-            AppliedEvent::Flusher(_) | AppliedEvent::Checkpoint(_) | AppliedEvent::Published(_)
+            AppliedEvent::Flusher(_)
+                | AppliedEvent::Checkpoint(_)
+                | AppliedEvent::Published(_)
+                | AppliedEvent::Erasure(_)
         ) {
             self.changed = Some(at.index);
         }
@@ -576,9 +579,10 @@ impl GroupMiner {
                 Ok(Vec::new())
             }
             AppliedEvent::MinerConfig(config) => self.configure(at, config),
-            AppliedEvent::Flusher(_) | AppliedEvent::Checkpoint(_) | AppliedEvent::Published(_) => {
-                Ok(Vec::new())
-            }
+            AppliedEvent::Flusher(_)
+            | AppliedEvent::Checkpoint(_)
+            | AppliedEvent::Published(_)
+            | AppliedEvent::Erasure(_) => Ok(Vec::new()),
             AppliedEvent::Installed(_) => Err(GroupMinerError::Installed { at }),
         }
     }

@@ -509,6 +509,9 @@ impl Keeping {
         if let Some(published) = &applied.published {
             kept.publish(index, published);
         }
+        if let Some(erasure) = &applied.erased {
+            kept.erase(index, erasure);
+        }
         if let Some(cut) = applied.cut {
             kept.checkpoint(cut);
         }
@@ -570,6 +573,8 @@ struct Applying {
     assigned: Option<NodeId>,
     /// The published entry applied at it (RFC 0065 §6.7).
     published: Option<ourios_wal::Published>,
+    /// The erasure entry applied at it (RFC 0065 §6.7).
+    erased: Option<ourios_wal::Erasure>,
 }
 
 impl Applying {
@@ -585,6 +590,10 @@ impl Applying {
             },
             AppliedEvent::Published(published) => Self {
                 published: Some(published.clone()),
+                ..Self::default()
+            },
+            AppliedEvent::Erasure(erasure) => Self {
+                erased: Some(erasure.clone()),
                 ..Self::default()
             },
             _ => Self::default(),
@@ -1711,6 +1720,45 @@ mod tests {
         };
         keeping.keep(at + 1, &Mined::default(), &passed);
         assert!(keys(at + 1).is_empty(), "retired by the checkpoint");
+    }
+
+    /// The follow task records an applied erasure entry in `Kept`, and the
+    /// checkpoint that reaches its position retires it (RFC 0065 §6.7).
+    #[test]
+    fn a_step_records_its_erasure_until_a_checkpoint_passes_it() {
+        let kept: Arc<Mutex<Kept>> = Arc::default();
+        let keeping = Keeping {
+            group: 0,
+            kept: Arc::clone(&kept),
+            drops: Meters::global().kept(),
+            flushing: None,
+        };
+        let erasing = Applying {
+            erased: Some(ourios_wal::Erasure {
+                request: 1,
+                tenant: "acme".to_owned(),
+                column: "attr.gen_ai.conversation.id".to_owned(),
+                value: "c-1".to_owned(),
+            }),
+            ..Applying::default()
+        };
+        let erased = || {
+            !kept
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .erasures()
+                .is_empty()
+        };
+
+        keeping.keep(5, &Mined::default(), &erasing);
+        assert!(erased(), "the erasure is in force");
+
+        let passed = Applying {
+            cut: Some(5),
+            ..Applying::default()
+        };
+        keeping.keep(6, &Mined::default(), &passed);
+        assert!(!erased(), "retired by the checkpoint");
     }
 
     /// A log that holds no entry.

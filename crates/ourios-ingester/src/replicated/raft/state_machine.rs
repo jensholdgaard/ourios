@@ -76,6 +76,9 @@ pub enum AppliedEvent {
     /// A file the flusher in force published, and the positions it holds
     /// (RFC 0065 §6.7).
     Published(ourios_wal::Published),
+    /// An erasure entry: a request whose matching rows below it no replica
+    /// serves or writes (RFC 0065 §6.7).
+    Erasure(ourios_wal::Erasure),
 }
 
 /// One [`AppliedEvent`] and the log position it applied at.
@@ -188,13 +191,10 @@ impl State {
                 let applies = self.group.flusher == Some(proposer);
                 Ok(applies.then(|| AppliedEvent::Published(published.clone())))
             }
-            // Read only by a build that applies it (`Control::HIGHEST_KIND`);
-            // one that reached here would otherwise skip an entry every
-            // replica must apply, so it stops instead (§6.5).
-            Control::Erasure(_) => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("control kind 0x{kind:02x} at {at} is not applied by this build"),
-            )),
+            // Every replica applies it: the compactor proposes it through
+            // `Erase` and names no proposer, and the leader checked the
+            // request is pending (§6.8).
+            Control::Erasure(ref erasure) => Ok(Some(AppliedEvent::Erasure(erasure.clone()))),
         }
     }
 
@@ -1259,6 +1259,42 @@ mod tests {
             [(3, format!("data/tenant_id=acme/{flusher}.parquet"))]
         );
         assert_eq!(sm.state().group.highest_kind, 0x05);
+    }
+
+    fn erasure_of(value: &str) -> EntryPayload<GroupEntry, Membership> {
+        let erasure = ourios_wal::Erasure {
+            request: 1,
+            tenant: "acme".to_owned(),
+            column: "attr.gen_ai.conversation.id".to_owned(),
+            value: value.to_owned(),
+        };
+        EntryPayload::Normal(GroupEntry::Control(Control::Erasure(erasure)))
+    }
+
+    /// RFC 0065 §6.7: every replica applies an erasure entry, whoever
+    /// proposed it (the compactor, through `Erase`, names no proposer), and
+    /// it reaches the follow task; the log's highest kind becomes 0x06.
+    #[tokio::test]
+    async fn every_erasure_entry_is_applied() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut sm, mut received) = mining(dir.path(), 16);
+        apply(&mut sm, vec![assign(1, 7)]).await;
+
+        apply(
+            &mut sm,
+            vec![entry(2, erasure_of("c-1")), entry(3, erasure_of("c-2"))],
+        )
+        .await;
+
+        let erased: Vec<(u64, String)> = drained(&mut received)
+            .into_iter()
+            .filter_map(|(at, event)| match event {
+                AppliedEvent::Erasure(entry) => Some((at, entry.value)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(erased, [(2, "c-1".to_owned()), (3, "c-2".to_owned())]);
+        assert_eq!(sm.state().group.highest_kind, 0x06);
     }
 
     fn batch_bytes() -> TimedBatch {

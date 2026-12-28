@@ -14,6 +14,7 @@ use super::{
 use crate::replicated::raft::cluster::{bind, serve as serve_on};
 use crate::replicated::raft::codec::raft_id;
 use crate::replicated::raft::state_machine::GroupSm;
+use crate::replicated::raft::transport::client::CONNECT_TIMEOUT;
 use crate::replicated::raft::transport::{Peers, ReplicationServer, VERSION};
 use crate::replicated::raft::types::LogId;
 
@@ -149,6 +150,11 @@ async fn a_node_refuses_another_version_and_a_missing_target_as_not_hosted() {
     let target: Arc<dyn EraseTarget> = Arc::new(Fake::Answer(Ok(1)));
     let refused = serve(Some(target), stale).await.expect_err("version");
     assert_eq!(classify(&refused), Outcome::NotHosted);
+    assert_eq!(
+        refused.code(),
+        Code::FailedPrecondition,
+        "a version mismatch is refused as every peer call refuses it"
+    );
     let refused = serve(None, EraseRequest::of(9, erasure()))
         .await
         .expect_err("no target");
@@ -198,7 +204,12 @@ async fn an_erasure_that_never_answers_is_uncertain_at_its_deadline() {
         .erase("n1", EraseRequest::of(9, erasure()), COMMIT)
         .await;
     assert!(matches!(outcome, Outcome::Uncertain(_)), "{outcome:?}");
-    assert!(started.elapsed() >= COMMIT, "gave up early");
+    let (elapsed, deadline) = (started.elapsed(), COMMIT + CONNECT_TIMEOUT);
+    assert!(elapsed >= deadline, "gave up early: {elapsed:?}");
+    assert!(
+        elapsed < deadline + Duration::from_secs(2),
+        "gave up late: {elapsed:?}"
+    );
 }
 
 #[tokio::test]

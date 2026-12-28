@@ -931,3 +931,31 @@ fn a_backfill_deferral_logs_the_deferred_event() {
         [("a".to_owned(), "backfill_in_progress".to_owned())]
     );
 }
+
+/// RFC 0065 §6.8 check 5 reads one request's marker: absent before it is
+/// requested, then in its rows phase with the store's write time, as the
+/// listing reports it, and in the tuples phase once the rows are gone.
+#[test]
+fn one_pending_erasure_reads_as_the_listing_reports_it() {
+    let bucket = tempfile::tempdir().expect("temp");
+    let store = store_at(bucket.path());
+    assert_eq!(pending_erasure(&store, "a", "c-1").expect("read"), None);
+
+    request_erasure(&store, "a", "c-1").expect("request");
+    let pending = pending_erasure(&store, "a", "c-1")
+        .expect("read")
+        .expect("requested");
+    let listed = pending_erasures_for(&store, "a").expect("list");
+    assert_eq!(listed, std::slice::from_ref(&pending));
+    assert_eq!(pending.phase, ErasurePhase::Rows);
+    assert!(pending.requested_at_unix_nanos > 0);
+    assert_eq!(pending_erasure(&store, "a", "c-2").expect("read"), None);
+
+    store
+        .put_blocking(&pending.marker, ERASURE_PHASE_TUPLES.to_vec())
+        .expect("advance");
+    let advanced = pending_erasure(&store, "a", "c-1")
+        .expect("read")
+        .expect("still requested");
+    assert_eq!(advanced.phase, ErasurePhase::Tuples);
+}

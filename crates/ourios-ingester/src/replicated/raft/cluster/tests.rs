@@ -20,6 +20,7 @@ use super::{
     group_dir, name, propose, wal_config, write,
 };
 
+mod erase;
 mod idle;
 mod mining;
 mod propose;

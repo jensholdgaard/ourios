@@ -110,6 +110,9 @@ impl Published {
 }
 
 impl Erasure {
+    /// The control kind an erasure entry is.
+    pub const KIND: u8 = super::KIND_ERASURE;
+
     pub(super) fn body_len(&self) -> usize {
         8 + 2 + self.tenant.len() + 4 + self.column.len() + 2 + self.value.len()
     }

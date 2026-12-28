@@ -13,6 +13,7 @@ mod checkpointer;
 pub mod checkpointing;
 mod codec;
 mod controls;
+pub mod erasures;
 pub mod flusher;
 pub mod flushing;
 pub mod formation;

@@ -25,6 +25,7 @@ use super::forward::LeaderTarget;
 use super::ingest::ReplicatedIngest;
 use super::layout::{self, LayoutError, VotingLayout};
 use super::raft::RaftTimings;
+use super::raft::erasures::Erasures;
 use super::raft::host::{GroupHost, HostError, HostRole, HostSpec};
 use super::raft::log_ids::{self, LockStart, RaftState, StartError, Waiting};
 use super::raft::proposals::Proposals;
@@ -104,6 +105,8 @@ pub struct Node {
     /// The flushers' proposals it answers, and the reports its stewards
     /// top up id blocks from.
     proposals: Arc<Proposals>,
+    /// The compactors' erasures it answers, through the same groups.
+    erasures: Arc<Erasures>,
 }
 
 impl Node {
@@ -123,6 +126,7 @@ impl Node {
         let forwards = LeaderTarget::new(writer, auth).with_denial_audit_sink(denials);
         server.serve_forwards(Arc::new(forwards));
         server.serve_proposals(Arc::clone(&self.proposals) as _);
+        server.serve_erasures(Arc::clone(&self.erasures) as _);
         server.serve_read_indexes(Arc::new(Reads::new(&self.host)));
         if !self.voter {
             server.serve_tail_target(Arc::new(TailReads::new(&self.host, self.peers.clone())));
@@ -173,17 +177,7 @@ pub async fn start(
         held: raft_state,
         replica,
         unchecked,
-    } = {
-        let (root, groups, store, layout) = (
-            wal.root.clone(),
-            groups.clone(),
-            store.clone(),
-            layout.clone(),
-        );
-        tokio::task::spawn_blocking(move || prepare(&root, &groups, &store, &layout))
-            .await
-            .map_err(|e| NodeError::RaftState(io::Error::other(e)))??
-    };
+    } = prepared(&wal.root, &groups, &store, &layout).await?;
     if unchecked {
         report_unchecked();
     }
@@ -208,7 +202,7 @@ pub async fn start(
     };
     let identity = Identity::new(node_id.clone(), id);
     let host = open_host(spec, identity, (tail_clients, erase_clients)).await?;
-    let proposals = Arc::new(Proposals::new(&host, &peers));
+    let (proposals, erasures) = leader_targets(&host, &peers, (&layout, &store));
     Ok(Node {
         id,
         host,
@@ -217,7 +211,39 @@ pub async fn start(
         peers,
         voter,
         proposals,
+        erasures,
     })
+}
+
+/// [`prepare`], off the runtime's workers.
+async fn prepared(
+    root: &Path,
+    groups: &[u32],
+    store: &Store,
+    layout: &VotingLayout,
+) -> Result<Prepared, NodeError> {
+    let (root, groups, store, layout) = (
+        root.to_path_buf(),
+        groups.to_vec(),
+        store.clone(),
+        layout.clone(),
+    );
+    tokio::task::spawn_blocking(move || prepare(&root, &groups, &store, &layout))
+        .await
+        .map_err(|e| NodeError::RaftState(io::Error::other(e)))?
+}
+
+/// What the node's groups answer as leader: the flushers' proposals, and
+/// the compactors' erasures through the same groups, routed by `layout`
+/// and checked against the markers in `store`.
+fn leader_targets(
+    host: &GroupHost,
+    peers: &Peers,
+    (layout, store): (&VotingLayout, &Store),
+) -> (Arc<Proposals>, Arc<Erasures>) {
+    let proposals = Arc::new(Proposals::new(host, peers));
+    let erasures = Erasures::new(Arc::clone(&proposals), layout.clone(), store.clone());
+    (proposals, Arc::new(erasures))
 }
 
 /// Open the groups `spec` describes, their peer listener answering as

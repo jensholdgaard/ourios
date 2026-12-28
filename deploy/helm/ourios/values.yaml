@@ -223,6 +223,10 @@ receiver:
       # Required; not yet enforced, since the tail read path (RFC 0065 §6.7)
       # is still being built.
       tailClients: []
+      # The compactors' client-certificate identities a voter admits to
+      # Erase (RFC 0065 §6.8). Empty admits no one: an erasure requested of
+      # the cluster then stays pending until a compactor identity is listed.
+      eraseClients: []
       # The cluster's DNS domain, which the peers' names end in:
       # <pod>.<service>.<namespace>.svc.<clusterDomain>.
       clusterDomain: cluster.local

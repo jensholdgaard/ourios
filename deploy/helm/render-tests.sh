@@ -747,6 +747,13 @@ check "RFC0065.17: peer names follow the release namespace and cluster domain" \
   "$(replicated_leaf tail_peers --namespace logs --set receiver.wal.replicated.clusterDomain=k8s.example | tr -d '"')"
 check "RFC0065.17: tail_clients are the querier identities" \
   "spiffe://cluster/querier" "$(replicated_leaf tail_clients | tr -d '"')"
+check "RFC0065.37: no erase_clients by default, so Erase admits no one" \
+  "" "$(replicated_leaf erase_clients)"
+check "RFC0065.37: erase_clients are the compactor identities" \
+  "spiffe://cluster/compactor-a,spiffe://cluster/compactor-b" \
+  "$(replicated_leaf erase_clients \
+       --set 'receiver.wal.replicated.eraseClients[0]=spiffe://cluster/compactor-a' \
+       --set 'receiver.wal.replicated.eraseClients[1]=spiffe://cluster/compactor-b' | tr -d '"')"
 check "RFC0065.17: scaling the tail pool changes tail_peers only (B24)" \
   "$(replicated_leaf peers)" "$(replicated_leaf peers --set walTail.replicas=2)"
 check "RFC0065.17: and tail_peers names every tail replica once scaled" \

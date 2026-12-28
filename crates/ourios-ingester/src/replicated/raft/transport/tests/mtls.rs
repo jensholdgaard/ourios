@@ -571,3 +571,133 @@ async fn a_querier_cannot_vote(restrict: impl FnOnce(&ReplicationServer<GroupSm>
     assert!(granted.vote_granted);
     node.kill().await;
 }
+
+const COMPACTOR: &str = "spiffe://cluster/compactor";
+
+/// An erase target that appends every erasure at index 7.
+struct Appends;
+
+impl super::super::erase::EraseTarget for Appends {
+    fn erase(&self, _: super::super::erase::Erasing) -> super::super::erase::ErasingFuture {
+        Box::pin(async {
+            Ok(crate::replicated::raft::codec::raft_id(
+                ourios_wal::RaftLogId { term: 1, index: 7 },
+            ))
+        })
+    }
+}
+
+fn an_erasure() -> super::super::erase::EraseRequest {
+    super::super::erase::EraseRequest::of(
+        GROUP,
+        ourios_wal::Erasure {
+            request: 1,
+            tenant: "acme".to_owned(),
+            column: "attr.gen_ai.conversation.id".to_owned(),
+            value: "c-1".to_owned(),
+        },
+    )
+}
+
+/// RFC0065.37 over mutual TLS: only a certificate naming an identity in
+/// `erase_clients` may call `Erase`; another replica's and a querier's are
+/// denied, and the erase client may not read the tail.
+#[tokio::test]
+async fn only_an_erase_client_can_erase_over_mutual_tls() {
+    use super::super::erase::Outcome as EraseOutcome;
+    use super::super::tail::{Outcome as TailOutcome, TailQuery};
+
+    let ca = Ca::new();
+    let dir = TempDir::new().expect("temp");
+    let server = ReplicationServer::<GroupSm>::default();
+    server.serve_erasures(Arc::new(Appends));
+    server.serve_tails(Arc::new(Fixed), Clients::only([QUERIER]));
+    server.admit_erase_clients(Clients::only([COMPACTOR]));
+    let (incoming, addr) = bind();
+    let _serving = serve_tls(server, incoming, &ca.node(dir.path(), "voter"));
+    let peers = |tls: &TlsSettings| {
+        Peers::mutual_tls(tls)
+            .expect("peers")
+            .with_addresses([("v".to_owned(), addr.to_string())])
+    };
+    let commit = Duration::from_millis(500);
+
+    let compactor = peers(&ca.client(dir.path(), "compactor", COMPACTOR));
+    let erased = compactor.erase("v", an_erasure(), commit).await;
+    assert!(
+        matches!(erased, EraseOutcome::Accepted { .. }),
+        "{erased:?}"
+    );
+    for (who, tls) in [
+        ("replica", ca.node(dir.path(), "replica")),
+        ("querier", ca.client(dir.path(), "querier", QUERIER)),
+    ] {
+        let refused = peers(&tls).erase("v", an_erasure(), commit).await;
+        assert_eq!(refused, EraseOutcome::Denied, "{who}");
+    }
+    let query = TailQuery {
+        group: 0,
+        tenant: "acme".to_owned(),
+        from: 0,
+    };
+    assert_eq!(
+        compactor.tail("v", query, Duration::from_secs(5)).await,
+        TailOutcome::Denied,
+        "an erase client may not read the tail"
+    );
+}
+
+/// With no `erase_clients`, every erasure is denied, a listed tail
+/// client's and a replica's alike.
+#[tokio::test]
+async fn no_erase_clients_denies_every_erasure() {
+    use super::super::erase::Outcome as EraseOutcome;
+
+    let ca = Ca::new();
+    let dir = TempDir::new().expect("temp");
+    let server = ReplicationServer::<GroupSm>::default();
+    server.serve_erasures(Arc::new(Appends));
+    let (incoming, addr) = bind();
+    let _serving = serve_tls(server, incoming, &ca.node(dir.path(), "voter"));
+    let compactor = Peers::mutual_tls(&ca.client(dir.path(), "compactor", COMPACTOR))
+        .expect("peers")
+        .with_addresses([("v".to_owned(), addr.to_string())]);
+
+    let refused = compactor
+        .erase("v", an_erasure(), Duration::from_millis(500))
+        .await;
+    assert_eq!(refused, EraseOutcome::Denied);
+}
+
+/// An erase client's certificate erases and nothing else: it may not vote.
+#[tokio::test]
+async fn an_erase_client_cannot_vote() {
+    a_querier_cannot_vote(|server| server.admit_erase_clients(Clients::only([QUERIER]))).await;
+}
+
+/// Serving the tail after admitting the erase clients keeps them: a node
+/// sets each up apart, in either order.
+#[tokio::test]
+async fn serving_the_tail_keeps_the_erase_clients() {
+    use super::super::erase::Outcome as EraseOutcome;
+
+    let ca = Ca::new();
+    let dir = TempDir::new().expect("temp");
+    let server = ReplicationServer::<GroupSm>::default();
+    server.serve_erasures(Arc::new(Appends));
+    server.admit_erase_clients(Clients::only([COMPACTOR]));
+    server.serve_tails(Arc::new(Fixed), Clients::only([QUERIER]));
+    let (incoming, addr) = bind();
+    let _serving = serve_tls(server, incoming, &ca.node(dir.path(), "voter"));
+    let compactor = Peers::mutual_tls(&ca.client(dir.path(), "compactor", COMPACTOR))
+        .expect("peers")
+        .with_addresses([("v".to_owned(), addr.to_string())]);
+
+    let erased = compactor
+        .erase("v", an_erasure(), Duration::from_millis(500))
+        .await;
+    assert!(
+        matches!(erased, EraseOutcome::Accepted { .. }),
+        "{erased:?}"
+    );
+}

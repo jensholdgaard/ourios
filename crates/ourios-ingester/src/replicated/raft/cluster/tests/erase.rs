@@ -226,3 +226,85 @@ fn log_holds_an_erasure(log: &super::super::super::log_store::GroupLogReader) ->
         })
     })
 }
+
+/// The compactor's fence (RFC 0065 §6.7) commits a request's erasure entry
+/// through the group's leader, following a follower's hint, from the
+/// layout recorded in the store; a refused entry fails the fence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_compactors_fence_commits_an_erasure_through_the_leader() {
+    use crate::replicated::erase_fence::EraseFence;
+    use crate::replicated::layout::LAYOUT_KEY;
+
+    let (cluster, leader, _, targets) = proposing_with_targets().await;
+    let store = Store::in_memory();
+    let voters: Vec<String> = (0..3).map(|i| name(cluster.id(i))).collect();
+    let layout = VotingLayout::new(voters, NonZeroU32::new(1).expect("one"), 3);
+    store
+        .put_blocking(LAYOUT_KEY, layout.encode().expect("encode"))
+        .expect("record the layout");
+    for (i, target) in targets.into_iter().enumerate() {
+        let server = cluster.node(i).host.server();
+        server.admit_erase_clients(Clients::anyone());
+        server.serve_erasures(Arc::new(Erasures::new(
+            target,
+            layout.clone(),
+            store.clone(),
+        )));
+    }
+    request_erasure(&store, "acme", "c-1").expect("request");
+    let request = pending_erasure(&store, "acme", "c-1")
+        .expect("read")
+        .expect("requested");
+    let fence = Arc::new(EraseFence::new(
+        cluster.peers().clone(),
+        store.clone(),
+        "attr.gen_ai.conversation.id".to_owned(),
+        (COMMIT, tokio::runtime::Handle::current()),
+    ));
+
+    let fenced = {
+        let (fence, request) = (Arc::clone(&fence), request.clone());
+        tokio::task::spawn_blocking(move || fence.fence(&request))
+            .await
+            .expect("join")
+    };
+    assert_eq!(fenced, Ok(()));
+    let log = cluster.node(leader).host.log(GROUP).expect("hosted");
+    let expected = Erasure {
+        request: request.requested_at_unix_nanos,
+        tenant: "acme".to_owned(),
+        column: "attr.gen_ai.conversation.id".to_owned(),
+        value: "c-1".to_owned(),
+    };
+    assert_eq!(
+        erasures_in(log),
+        [expected],
+        "the leader's log holds the request's entry, naming the erasure column"
+    );
+
+    let stale = crate::compactor::ErasureRequest {
+        requested_at_unix_nanos: request.requested_at_unix_nanos + 1,
+        ..request
+    };
+    let refused = tokio::task::spawn_blocking(move || fence.fence(&stale))
+        .await
+        .expect("join");
+    assert!(
+        refused.as_ref().is_err_and(|why| why.contains("refused")),
+        "{refused:?}"
+    );
+    cluster.shutdown().await;
+}
+
+/// Every erasure entry `log` holds, in log order.
+fn erasures_in(log: &super::super::super::log_store::GroupLogReader) -> Vec<Erasure> {
+    (0..1_000)
+        .filter_map(|index| log.entry(index))
+        .filter_map(|entry| match entry.payload {
+            openraft::EntryPayload::Normal(GroupEntry::Control(Control::Erasure(erasure))) => {
+                Some(erasure)
+            }
+            _ => None,
+        })
+        .collect()
+}

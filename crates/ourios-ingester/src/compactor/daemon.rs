@@ -311,6 +311,7 @@ fn sweep_deriving(
     let mut hooks = SweepHooks {
         observe: observe.as_mut().map(|f| f as &mut SweepObserver<'_>),
         erasure_match: erasure_match.as_ref().map(|f| f as &ErasureMatch<'_>),
+        erasure_fence: None,
         gauges,
     };
     let result = run_sweep_committing(

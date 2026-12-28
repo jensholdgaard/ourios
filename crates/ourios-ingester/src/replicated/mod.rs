@@ -8,6 +8,7 @@
 //! path over it (§6.3), with [`forward`] its leader's side of `Forward`
 //! and [`route`] its sender's (§6.8), not yet wired into a served role.
 
+pub mod erase_fence;
 pub mod forward;
 pub mod ingest;
 pub mod layout;

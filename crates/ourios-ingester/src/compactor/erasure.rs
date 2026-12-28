@@ -219,7 +219,7 @@ pub(super) fn pending_erasures_under(
 /// The RFC 0047 §3.6 erasure pass (rows phase).
 pub(super) fn erase_pending(
     sweep: &mut Sweep<'_, '_>,
-    erasure_match: Option<&ErasureMatch<'_>>,
+    (erasure_match, fence): (Option<&ErasureMatch<'_>>, Option<&ErasureFence<'_>>),
     settle_nanos: u64,
 ) -> Result<(), IngestError> {
     for request in pending_erasures(sweep.store)? {
@@ -249,7 +249,7 @@ pub(super) fn erase_pending(
         };
         if request.phase == ErasurePhase::Rows {
             match erasure_match {
-                Some(matches) => erase_rows(sweep, matches, &mut outcome),
+                Some(matches) => erase_rows(sweep, (matches, fence), &mut outcome),
                 None => sweep.report.errors.push(format!(
                     "erase {:?} {:?}: no conversation column configured \
                      (auth.openfga.visibility.objects) — request left pending",
@@ -320,8 +320,15 @@ type Checked = HashMap<PartitionKey, u64>;
 /// flush file or moved past its checked generation (a late file, or a
 /// second compactor's consolidation of one). Once a pass finds nothing to
 /// rewrite, advance the marker to `Tuples` (RFC 0009 §3.4 erasure note).
-fn erase_rows(sweep: &mut Sweep<'_, '_>, matches: &ErasureMatch<'_>, outcome: &mut ErasureOutcome) {
+fn erase_rows(
+    sweep: &mut Sweep<'_, '_>,
+    (matches, fence): (&ErasureMatch<'_>, Option<&ErasureFence<'_>>),
+    outcome: &mut ErasureOutcome,
+) {
     let request = outcome.request.clone();
+    if !fenced(sweep, fence, &request, "before its rewrite") {
+        return;
+    }
     let id = request.conversation_id.as_str();
     let drop = |record: &MinedRecord| matches(record, id);
     let Some(partitions) = tenant_partitions(sweep, &request) else {
@@ -336,16 +343,30 @@ fn erase_rows(sweep: &mut Sweep<'_, '_>, matches: &ErasureMatch<'_>, outcome: &m
     if !erase_each(sweep, &partitions, &mut erasing) {
         return;
     }
+    if confirmed(sweep, &request, &mut erasing)
+        && fenced(sweep, fence, &request, "after its rewrite")
+    {
+        advance_marker(sweep, erasing.outcome);
+    }
+}
+
+/// Rewrite again whatever changed since the last pass, until a pass finds
+/// nothing changed (`true`) or the rounds run out or a rewrite fails
+/// (`false`, recorded).
+fn confirmed(
+    sweep: &mut Sweep<'_, '_>,
+    request: &ErasureRequest,
+    erasing: &mut Erasing<'_, '_>,
+) -> bool {
     for _ in 0..CONFIRMING_ROUNDS {
-        let Some(changed) = changed_partitions(sweep, &request, erasing.checked) else {
-            return;
+        let Some(changed) = changed_partitions(sweep, request, erasing.checked) else {
+            return false;
         };
         if changed.is_empty() {
-            advance_marker(sweep, erasing.outcome);
-            return;
+            return true;
         }
-        if !erase_each(sweep, &changed, &mut erasing) {
-            return;
+        if !erase_each(sweep, &changed, erasing) {
+            return false;
         }
     }
     sweep.report.errors.push(format!(
@@ -353,6 +374,28 @@ fn erase_rows(sweep: &mut Sweep<'_, '_>, matches: &ErasureMatch<'_>, outcome: &m
          passes — request left in the rows phase",
         request.tenant, request.conversation_id
     ));
+    false
+}
+
+/// Run `fence` for `request`, `when` in its rows phase; whether it held
+/// (or there is none), with the failure recorded otherwise.
+fn fenced(
+    sweep: &mut Sweep<'_, '_>,
+    fence: Option<&ErasureFence<'_>>,
+    request: &ErasureRequest,
+    when: &str,
+) -> bool {
+    match fence.map(|fence| fence(request)) {
+        None | Some(Ok(())) => true,
+        Some(Err(why)) => {
+            sweep.report.errors.push(format!(
+                "erase {:?} {:?}: the erasure entries {when} did not commit ({why}) \
+                 — request left in the rows phase",
+                request.tenant, request.conversation_id
+            ));
+            false
+        }
+    }
 }
 
 /// The tenant's hour partitions, or `None` with the listing error recorded.

@@ -494,6 +494,7 @@ fn erasure_keeps_the_rows_phase_when_its_manifest_swap_lost() {
     let mut hooks = SweepHooks {
         observe: None,
         erasure_match: Some(&erase_all),
+        erasure_fence: None,
         gauges: None,
     };
 
@@ -556,6 +557,7 @@ fn rfc0009_12_erasure_rewrites_a_settled_partition_the_planner_skips() {
     let mut hooks = SweepHooks {
         observe: None,
         erasure_match: Some(&erase_template_1),
+        erasure_fence: None,
         gauges: None,
     };
 

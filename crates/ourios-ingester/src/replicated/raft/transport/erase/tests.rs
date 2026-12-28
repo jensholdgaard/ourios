@@ -165,6 +165,7 @@ async fn a_node_refuses_another_version_and_a_missing_target_as_not_hosted() {
 fn node(fake: Fake) -> (Peers, crate::replicated::raft::cluster::Serving) {
     let server = ReplicationServer::<GroupSm>::default();
     server.serve_erasures(Arc::new(fake));
+    server.admit_erase_clients(crate::replicated::raft::transport::tail::Clients::anyone());
     let (incoming, addr) = bind();
     let peers = Peers::plaintext().with_addresses([("n1".to_owned(), addr.to_string())]);
     (peers, serve_on(server, incoming))

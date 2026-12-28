@@ -209,6 +209,15 @@ where
             .admit(clients);
     }
 
+    /// Admit `clients` to `Erase` and to nothing else (RFC 0065 §6.8):
+    /// with none, every erasure is denied.
+    pub fn admit_erase_clients(&self, clients: Clients) {
+        self.tails
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .admit_erasers(clients);
+    }
+
     /// Serve the tail with `target`, to the clients already admitted.
     pub fn serve_tail_target(&self, target: Arc<dyn TailTarget>) {
         self.tails
@@ -219,7 +228,9 @@ where
 
     /// Serve the tail with `target` to `clients`, replacing any earlier one.
     pub fn serve_tails(&self, target: Arc<dyn TailTarget>, clients: Clients) {
-        *self.tails.write().unwrap_or_else(PoisonError::into_inner) = Tails::new(target, clients);
+        let mut tails = self.tails.write().unwrap_or_else(PoisonError::into_inner);
+        tails.serve(target);
+        tails.admit(clients);
     }
 
     fn read_index_target(&self) -> Option<Arc<dyn ReadIndexTarget>> {

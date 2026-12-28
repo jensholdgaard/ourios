@@ -59,6 +59,9 @@ pub struct NodeStart {
     /// The querier identities that may read the tail, and make no other
     /// peer call (RFC0065.13).
     pub tail_clients: Vec<String>,
+    /// The compactor identities that may call `Erase`, and make no other
+    /// peer call (RFC0065.37); with none, every erasure is denied.
+    pub erase_clients: Vec<String>,
 }
 
 /// Why a node did not start.
@@ -164,6 +167,7 @@ pub async fn start(
         scan,
         retry,
         tail_clients,
+        erase_clients,
     } = start;
     let Prepared {
         held: raft_state,
@@ -203,7 +207,7 @@ pub async fn start(
         timings,
     };
     let identity = Identity::new(node_id.clone(), id);
-    let host = open_host(spec, identity, Clients::only(tail_clients)).await?;
+    let host = open_host(spec, identity, (tail_clients, erase_clients)).await?;
     let proposals = Arc::new(Proposals::new(&host, &peers));
     Ok(Node {
         id,
@@ -217,16 +221,18 @@ pub async fn start(
 }
 
 /// Open the groups `spec` describes, their peer listener answering as
-/// `identity` and restricting `tail_clients` to the tail calls.
+/// `identity`, restricting `tail_clients` to the tail calls and
+/// `erase_clients` to `Erase`.
 async fn open_host(
     spec: HostSpec,
     identity: Identity,
-    tail_clients: Clients,
+    (tail_clients, erase_clients): (Vec<String>, Vec<String>),
 ) -> Result<GroupHost, NodeError> {
     let host = GroupHost::open(spec).await.map_err(NodeError::Host)?;
     let server = host.server();
     server.identify_as(identity);
-    server.admit_tail_clients(tail_clients);
+    server.admit_tail_clients(Clients::only(tail_clients));
+    server.admit_erase_clients(Clients::only(erase_clients));
     Ok(host)
 }
 

@@ -44,6 +44,7 @@ pub(super) fn n0_named(name: &str, wal_root: &Path, store: &Store, peers: Peers)
         scan: ScanOptions::default(),
         retry: Duration::from_millis(10),
         tail_clients: vec!["querier".to_owned()],
+        erase_clients: Vec::new(),
     }
 }
 

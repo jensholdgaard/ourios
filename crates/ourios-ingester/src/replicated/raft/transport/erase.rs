@@ -90,7 +90,8 @@ pub enum Refusal {
     Failed(String),
 }
 
-type ErasingFuture = Pin<Box<dyn Future<Output = Result<LogId, Refusal>> + Send>>;
+/// What an [`EraseTarget`] answers: the entry's committed log id, or why it refused.
+pub type ErasingFuture = Pin<Box<dyn Future<Output = Result<LogId, Refusal>> + Send>>;
 
 /// The node's side of `Erase`.
 pub trait EraseTarget: Send + Sync + 'static {
@@ -184,6 +185,9 @@ pub enum Outcome {
     NotLeader { leader: Option<String> },
     /// The node does not host the group.
     NotHosted,
+    /// The caller's certificate names no identity in the node's
+    /// `erase_clients`: nothing was appended.
+    Denied,
     /// The call was never sent.
     Unreached(String),
     /// The leader found the request malformed, a defect.
@@ -211,6 +215,7 @@ fn classify(status: &Status) -> Outcome {
             leader: text(LEADER).map(str::to_owned),
         },
         (Some("not_hosted"), _) | (None, Code::Unimplemented) => Outcome::NotHosted,
+        (None, Code::PermissionDenied) => Outcome::Denied,
         (Some("malformed"), _) => Outcome::Malformed(message()),
         (Some("wrong_group"), _) => Outcome::WrongGroup,
         (Some("not_pending"), _) => Outcome::NotPending,

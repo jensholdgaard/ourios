@@ -954,6 +954,9 @@ wal:
     tail_replicas: {{ . | quote }}
     {{- end }}
     tail_clients: {{ join "," $r.tailClients | quote }}
+    {{- with $r.eraseClients }}
+    erase_clients: {{ join "," . | quote }}
+    {{- end }}
     tls:
       cert_file: "/etc/ourios-tls/replication/tls.crt"
       key_file: "/etc/ourios-tls/replication/tls.key"

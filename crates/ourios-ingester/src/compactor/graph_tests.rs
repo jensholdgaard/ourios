@@ -670,7 +670,23 @@ async fn a_targets_fence_runs_around_each_erasure() {
             "holds: {holds}"
         );
         assert_eq!(report.erasures[0].finished, holds, "holds: {holds}");
-        let erased_rows_left = graph.live_rows().len() < 3;
-        assert_eq!(erased_rows_left, holds, "holds: {holds}");
+        let mut left: Vec<String> = graph
+            .live_rows()
+            .iter()
+            .filter_map(|row| {
+                ourios_parquet::promoted::project_string_value(
+                    &row.attributes,
+                    "gen_ai.conversation.id",
+                )
+                .map(str::to_owned)
+            })
+            .collect();
+        left.sort();
+        let expected: &[&str] = if holds {
+            &["c-2"]
+        } else {
+            &["c-1", "c-1", "c-2"]
+        };
+        assert_eq!(left, expected, "holds: {holds}");
     }
 }

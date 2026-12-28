@@ -916,3 +916,93 @@ fn a_flushers_store_calls_have_a_deadline() {
     let source = publishing.source(7).expect("a known group");
     assert_eq!(source.store.deadline(), Some(STORE_CALL_DEADLINE));
 }
+
+/// RFC 0065 §6.7: a replica named flusher after applying an erasure entry
+/// publishes none of the matching rows below the entry's position, from
+/// its backlog or its later steps; every other row is published.
+#[test]
+fn a_named_replica_publishes_no_row_an_applied_erasure_matches() {
+    use ourios_core::otlp::any_value::Value;
+    use ourios_core::otlp::{AnyValue, KeyValue};
+    let mut f = fixture(true, Bounds::default());
+    for (_, mined) in &mut f.log {
+        for row in &mut mined.rows {
+            row.record.attributes.push(KeyValue {
+                key: "gen_ai.conversation.id".to_owned(),
+                value: Some(AnyValue {
+                    value: Some(Value::StringValue("c-1".to_owned())),
+                }),
+                ..KeyValue::default()
+            });
+        }
+    }
+    f.step(0..5, None);
+    let cutoff = index_at(&f, 4);
+    f.kept.erase(
+        cutoff,
+        &ourios_wal::Erasure {
+            request: 1,
+            tenant: "acme".to_owned(),
+            column: "attr.gen_ai.conversation.id".to_owned(),
+            value: "c-1".to_owned(),
+        },
+    );
+
+    f.step(5..10, Some(me()));
+
+    let expected: Vec<MinedRecord> = f
+        .rows_of(0..10)
+        .into_iter()
+        .filter(|row| {
+            let seq = row.ingest_position.map_or(u64::MAX, |p| p.seq);
+            !(row.tenant_id.as_str() == "acme" && seq < cutoff)
+        })
+        .collect();
+    assert!(
+        expected.len() < f.rows_of(0..10).len(),
+        "the erasure matches rows"
+    );
+    assert_eq!(f.published(), expected);
+}
+
+/// The live publication's write filter takes an erasure at the plan that
+/// first sees it, not only at the next publish: an age sweep's drain run
+/// in between writes none of the matching rows already buffered.
+#[test]
+fn a_sweep_between_plan_and_publish_writes_no_erased_row() {
+    use ourios_core::otlp::any_value::Value;
+    use ourios_core::otlp::{AnyValue, KeyValue};
+    let mut f = fixture(true, Bounds::default());
+    for (_, mined) in &mut f.log {
+        for row in &mut mined.rows {
+            row.record.attributes.push(KeyValue {
+                key: "gen_ai.conversation.id".to_owned(),
+                value: Some(AnyValue {
+                    value: Some(Value::StringValue("c-1".to_owned())),
+                }),
+                ..KeyValue::default()
+            });
+        }
+    }
+    f.step(0..5, Some(me()));
+    let cutoff = index_at(&f, 4);
+    f.kept.erase(
+        cutoff,
+        &ourios_wal::Erasure {
+            request: 1,
+            tenant: "acme".to_owned(),
+            column: "attr.gen_ai.conversation.id".to_owned(),
+            value: "c-1".to_owned(),
+        },
+    );
+
+    let _ = f.flushing.plan(None, &f.kept);
+    let publication = f.flushing.current().borrow().clone().expect("publishing");
+    assert!(publication.flush_all(), "the sweep's drain");
+
+    let erased = f.published().into_iter().filter(|row| {
+        let seq = row.ingest_position.map_or(u64::MAX, |p| p.seq);
+        row.tenant_id.as_str() == "acme" && seq < cutoff
+    });
+    assert_eq!(erased.count(), 0, "no erased row reaches the sweep's file");
+}

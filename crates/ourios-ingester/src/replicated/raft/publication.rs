@@ -13,7 +13,7 @@
 //! and a full flush are the caller's to drive, and flushes run one at a
 //! time.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
@@ -22,7 +22,7 @@ use ourios_core::audit::{AuditEvent, AuditSink as _};
 use ourios_core::record::{IngestPosition, MinedRecord};
 use ourios_core::sync::lock_recover;
 
-use super::kept::Kept;
+use super::kept::{Erasures, Kept};
 use super::mining::MinedRow;
 use crate::audit_sink::SharedParquetAuditSink;
 use crate::publish::PublishCoordinator;
@@ -44,6 +44,12 @@ pub struct Publication {
     /// How many times it was discarded: what was buffered before a discard
     /// is no longer here to flush.
     discards: AtomicU64,
+    /// The erasure entries the replica applied, whose matching rows no
+    /// file written from now on holds (RFC 0065 §6.7): the record sink's
+    /// write filter reads it at every write.
+    erased: Arc<Mutex<Erasures>>,
+    /// The erasures changed since the buffers were last purged of them.
+    unpurged: AtomicBool,
 }
 
 impl Publication {
@@ -54,7 +60,16 @@ impl Publication {
     pub fn new(log: u32, records: ParquetRecordSink, events: SharedParquetAuditSink) -> Self {
         let barrier = events.clone();
         let quarantine = events.clone();
+        let erased: Arc<Mutex<Erasures>> = Arc::default();
+        let filter = Arc::clone(&erased);
         let records = records
+            // A record already drained when an erasure applies, or handed
+            // back for a retry, is checked again when it is written.
+            .with_write_filter(Arc::new(move |record: &MinedRecord| {
+                record
+                    .ingest_position
+                    .is_some_and(|position| lock_recover(&filter).matches(record, position.seq))
+            }))
             // Flushing, not `settled`: no encode worker is on this path,
             // and a handoff must not leave rows past the ceiling while its
             // own events wait for a drain the handoff excludes.
@@ -69,6 +84,8 @@ impl Publication {
             handoff: Mutex::new(true),
             writing: Mutex::new(()),
             discards: AtomicU64::new(0),
+            erased,
+            unpurged: AtomicBool::new(false),
         }
     }
 
@@ -112,8 +129,41 @@ impl Publication {
         for event in audit {
             events.emit(event.clone());
         }
+        // A snapshot, not the lock: an inline flush below runs the record
+        // sink's write filter, which takes it.
+        let erased = lock_recover(&self.erased).clone();
         for row in rows {
-            self.coordinator.emit_published(self.stamped(row));
+            if !erased.hides(row) {
+                self.coordinator.emit_published(self.stamped(row));
+            }
+        }
+    }
+
+    /// Keep the rows `current`, the erasure entries the replica applied,
+    /// match out of every file written from now on (RFC 0065 §6.7), the
+    /// record sink's write filter included. Takes no lock a write holds
+    /// across I/O, so it may run while `Kept` is held.
+    pub(in crate::replicated::raft) fn set_erasures(&self, current: &Erasures) {
+        let mut erased = lock_recover(&self.erased);
+        if *erased != *current {
+            current.clone_into(&mut erased);
+            self.unpurged.store(true, Ordering::Release);
+        }
+    }
+
+    /// Release the buffered records the erasures match since they last
+    /// changed: the write filter already keeps them out of every file.
+    pub(in crate::replicated::raft) fn purge_erased(&self) {
+        if !self.unpurged.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let erased = lock_recover(&self.erased).clone();
+        if !erased.is_empty() {
+            self.coordinator.record().drop_matching(|record| {
+                record
+                    .ingest_position
+                    .is_some_and(|position| erased.matches(record, position.seq))
+            });
         }
     }
 

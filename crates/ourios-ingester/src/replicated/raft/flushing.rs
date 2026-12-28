@@ -23,7 +23,7 @@ use ourios_parquet::{PromotedAttributes, Store};
 use ourios_semconv as semconv;
 
 use super::formation::{Formation, formed_key};
-use super::kept::Kept;
+use super::kept::{Erasures, Kept};
 use super::mining::{Mined, MinedRow, SharedLog};
 use super::publication::Publication;
 use super::telemetry::Replays;
@@ -238,6 +238,8 @@ pub struct Flushing {
     /// Where each file its publication stores is announced (§6.7), when
     /// this replica proposes published entries.
     announced: Option<mpsc::Sender<Stored>>,
+    /// The replica's applied erasure entries as of the last plan.
+    erasures: Erasures,
 }
 
 impl Flushing {
@@ -259,6 +261,7 @@ impl Flushing {
             backlog_copies: 0,
             current: watch::Sender::new(None),
             announced: None,
+            erasures: Erasures::default(),
         }
     }
 
@@ -326,6 +329,14 @@ impl Flushing {
     /// the step's output, is held; it does no I/O, so whoever holds `kept`
     /// is not kept waiting on the store.
     pub fn plan(&mut self, assigned: Option<NodeId>, kept: &Kept) -> Need {
+        if self.erasures != *kept.erasures() {
+            kept.erasures().clone_into(&mut self.erasures);
+        }
+        // The live publication's write filter takes them now, so an age
+        // sweep that drains before this step publishes writes none of them.
+        if let Some(publication) = &self.publication {
+            publication.set_erasures(&self.erasures);
+        }
         if let Some(assigned) = assigned {
             self.named = assigned == self.replica;
         }
@@ -417,6 +428,9 @@ impl Flushing {
     /// Returns the gap a replay has just rebuilt through, for the caller to
     /// drop from `kept` ([`Kept::replayed`]) before planning again.
     pub fn publish(&mut self, need: Need, out: &Mined) -> Option<u64> {
+        if let Some(publication) = &self.publication {
+            publication.purge_erased();
+        }
         match need {
             Need::Replay { gap } => return self.replay(gap),
             Need::Hold => self.hold(),
@@ -428,6 +442,7 @@ impl Flushing {
             }
             Need::Backlog(backlog) => {
                 let publication = self.publication()?;
+                publication.set_erasures(&self.erasures);
                 publication.resume();
                 self.active = true;
                 publication.publish(&backlog.audit, &backlog.rows);

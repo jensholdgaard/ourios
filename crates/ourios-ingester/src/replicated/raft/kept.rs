@@ -17,7 +17,7 @@ use ourios_core::audit::{AuditEvent, AuditPayload, TemplateChange};
 use ourios_core::tenant::TenantId;
 use ourios_wal::{Erasure, Published};
 
-use self::erased::Erasures;
+pub(in crate::replicated::raft) use self::erased::Erasures;
 use self::published::PublishedFiles;
 
 use super::mining::{Mined, MinedRow};
@@ -171,6 +171,11 @@ impl Kept {
         if at > self.cut {
             self.erased.record(at, erasure);
         }
+    }
+
+    /// The erasure entries applied above the cut.
+    pub(in crate::replicated::raft) fn erasures(&self) -> &Erasures {
+        &self.erased
     }
 
     /// Whether an applied erasure entry hides `row` (RFC 0065 §6.7).

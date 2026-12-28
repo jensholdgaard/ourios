@@ -217,6 +217,8 @@ pub struct ParquetRecordSink {
     /// (`storage.promoted_attributes`, §3.2). Defaults to the implicit
     /// `service.name`-only set; set via [`Self::with_promoted_attributes`].
     promoted: PromotedAttributes,
+    /// Records left out of every write: see [`Self::with_write_filter`].
+    excluded: Option<WriteFilter>,
 }
 
 /// Cheap per-record footprint estimate driving the size trigger + ceiling — a
@@ -280,6 +282,9 @@ fn split_poisoned(
     }
 }
 
+/// Whether a record is to be left out of every write from now on.
+pub type WriteFilter = Arc<dyn Fn(&MinedRecord) -> bool + Send + Sync>;
+
 /// `/`-delimited object key for a partition's flushed file: the RFC 0005 §3.4
 /// Hive path (relative to the store root) plus a `UUIDv7` name. Mirrors
 /// `ourios_parquet::Writer`'s key; object keys are `/`-delimited on every host.
@@ -311,6 +316,7 @@ impl ParquetRecordSink {
             held: crate::held::HeldTenants::default(),
             metrics: SinkMetrics::new(),
             promoted: PromotedAttributes::default(),
+            excluded: None,
         }
     }
 
@@ -327,13 +333,24 @@ impl ParquetRecordSink {
         &self,
         batches: Vec<(PartitionKey, Vec<MinedRecord>)>,
     ) -> Vec<(PartitionKey, Vec<MinedRecord>)> {
-        if !self.held.any() {
-            return batches;
+        let batches = if self.held.any() {
+            batches
+                .into_iter()
+                .filter(|(key, _)| !self.holds(&key.tenant_id))
+                .collect()
+        } else {
+            batches
+        };
+        match &self.excluded {
+            None => batches,
+            Some(excluded) => batches
+                .into_iter()
+                .filter_map(|(key, mut records)| {
+                    records.retain(|record| !excluded(record));
+                    (!records.is_empty()).then_some((key, records))
+                })
+                .collect(),
         }
-        batches
-            .into_iter()
-            .filter(|(key, _)| !self.holds(&key.tenant_id))
-            .collect()
     }
 
     /// The ceiling (RFC0014.4): flush the largest partition inline to make
@@ -383,6 +400,15 @@ impl ParquetRecordSink {
     #[must_use]
     pub fn with_audit_sink(mut self, sink: Box<dyn ourios_core::audit::AuditSink + Send>) -> Self {
         self.audit = Some(sink);
+        self
+    }
+
+    /// Install a write filter: a record it matches when a partition is
+    /// written is left out of the file and dropped, never requeued, however
+    /// long ago it was buffered or handed back (RFC 0065 §6.7's erasure).
+    #[must_use]
+    pub fn with_write_filter(mut self, filter: WriteFilter) -> Self {
+        self.excluded = Some(filter);
         self
     }
 
@@ -476,6 +502,7 @@ impl ParquetRecordSink {
         trigger: &'static str,
     ) -> Result<(), FlushError> {
         let flush_start = Instant::now();
+        self.drop_excluded_in(key);
         let bytes = match self.buffers.get(key) {
             Some(buf) if !buf.records.is_empty() => {
                 match encode_records_to_parquet_with_promoted(
@@ -534,6 +561,61 @@ impl ParquetRecordSink {
     /// Remove `key`'s (empty) buffer entry and release its byte
     /// accounting — the flush-success bookkeeping minus the flush
     /// counters (nothing was published).
+    /// Drop the records of `key`'s buffer the write filter matches now,
+    /// just before that buffer is written.
+    fn drop_excluded_in(&mut self, key: &PartitionKey) {
+        let Some(excluded) = self.excluded.clone() else {
+            return;
+        };
+        let Some(buf) = self.buffers.get_mut(key) else {
+            return;
+        };
+        let mut released = 0usize;
+        buf.records.retain(|record| {
+            let erase = excluded(record);
+            if erase {
+                released = released.saturating_add(estimate_bytes(record));
+            }
+            !erase
+        });
+        buf.est_bytes = buf.est_bytes.saturating_sub(released);
+        let emptied = buf.records.is_empty();
+        self.total_bytes = self.total_bytes.saturating_sub(released);
+        self.metrics
+            .add_buffered(-i64::try_from(released).unwrap_or(i64::MAX));
+        if emptied {
+            self.drop_emptied_buffer(key);
+        }
+    }
+
+    /// [`SharedParquetSink::drop_matching`] under the sink's lock.
+    fn drop_matching(&mut self, erased: &dyn Fn(&MinedRecord) -> bool) -> usize {
+        let mut dropped = 0;
+        let mut emptied = Vec::new();
+        for (key, buf) in &mut self.buffers {
+            let mut released = 0usize;
+            buf.records.retain(|record| {
+                let erase = erased(record);
+                if erase {
+                    released = released.saturating_add(estimate_bytes(record));
+                    dropped += 1;
+                }
+                !erase
+            });
+            buf.est_bytes = buf.est_bytes.saturating_sub(released);
+            self.total_bytes = self.total_bytes.saturating_sub(released);
+            self.metrics
+                .add_buffered(-i64::try_from(released).unwrap_or(i64::MAX));
+            if buf.records.is_empty() {
+                emptied.push(key.clone());
+            }
+        }
+        for key in emptied {
+            self.drop_emptied_buffer(&key);
+        }
+        dropped
+    }
+
     fn drop_emptied_buffer(&mut self, key: &PartitionKey) {
         if let Some(buf) = self.buffers.remove(key) {
             debug_assert!(buf.records.is_empty(), "only for emptied buffers");
@@ -1441,6 +1523,14 @@ impl SharedParquetSink {
     pub fn purge_held(&self) {
         self.lock().purge_held();
     }
+
+    /// Drop every buffered record `erased` matches, releasing its bytes:
+    /// an erasure the replicated WAL's flusher has applied keeps its rows
+    /// out of every file it publishes afterwards (RFC 0065 §6.7). How many
+    /// it dropped.
+    pub fn drop_matching(&self, erased: impl Fn(&MinedRecord) -> bool) -> usize {
+        self.lock().drop_matching(&erased)
+    }
 }
 
 impl RecordSink for SharedParquetSink {
@@ -1635,6 +1725,100 @@ mod tests {
             store.get_blocking(object).is_ok(),
             "{object} is in the store"
         );
+    }
+
+    /// `drop_matching` takes exactly the matching records out of the
+    /// buffers, with their bytes, and leaves every other one to publish.
+    #[test]
+    fn drop_matching_releases_the_matching_records_and_their_bytes() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let handle = SharedParquetSink::new(ParquetRecordSink::new(
+            Store::local(dir.path()).expect("local store"),
+            never_flush(),
+        ));
+        let kept = rec("keep");
+        let (erased_a, erased_b) = (rec("erase"), rec("erase"));
+        let kept_bytes = estimate_bytes(&kept);
+        for record in [erased_a, kept.clone(), erased_b] {
+            handle.clone().emit(record);
+        }
+
+        let dropped = handle.drop_matching(|record| record.tenant_id.as_str() == "erase");
+
+        assert_eq!(dropped, 2);
+        assert_eq!(handle.buffered_records(), 1);
+        assert_eq!(handle.buffered_bytes(), kept_bytes);
+    }
+
+    /// A write filter decides at write time: records buffered, or handed
+    /// back for a retry, before it matched them are still never written,
+    /// on the off-lock publish and the locked flush alike.
+    #[test]
+    fn a_write_filter_keeps_matching_records_out_of_every_later_write() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = Store::local(dir.path()).expect("local store");
+        let on = Arc::new(AtomicBool::new(false));
+        let filter = Arc::clone(&on);
+        let handle = SharedParquetSink::new(
+            ParquetRecordSink::new(store.clone(), never_flush()).with_write_filter(Arc::new(
+                move |record: &MinedRecord| {
+                    filter.load(Ordering::SeqCst) && record.tenant_id.as_str() == "erase"
+                },
+            )),
+        );
+        let (erased, kept) = (rec("erase"), rec("keep"));
+        let erased_key = PartitionKey::derive(&erased).expect("key");
+        let kept_key = PartitionKey::derive(&kept).expect("key");
+        handle.clone().emit(erased.clone());
+        on.store(true, Ordering::SeqCst);
+
+        let mut stored = Vec::new();
+        let failed = handle.publish_unrequeued(
+            vec![(erased_key, vec![erased]), (kept_key, vec![kept])],
+            "test",
+            |_, _, records| stored.extend(records.iter().map(|r| r.tenant_id.clone())),
+        );
+        handle.flush_all();
+
+        assert!(failed.is_empty());
+        assert_eq!(
+            stored,
+            [TenantId::new("keep")],
+            "a retried batch is filtered"
+        );
+        assert_eq!(
+            handle.buffered_records(),
+            0,
+            "the buffered match is dropped"
+        );
+        let files = store
+            .list_blocking(Some("data/tenant_id=erase"))
+            .expect("list");
+        assert!(
+            files.is_empty(),
+            "nothing of the erased tenant is written: {files:?}"
+        );
+    }
+
+    /// A partition the write filter empties at its flush leaves no empty
+    /// buffer behind, whose stale age a later record would inherit.
+    #[test]
+    fn a_partition_the_write_filter_empties_is_removed() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mut sink =
+            ParquetRecordSink::new(Store::local(dir.path()).expect("store"), never_flush())
+                .with_write_filter(Arc::new(|record: &MinedRecord| {
+                    record.tenant_id.as_str() == "erase"
+                }));
+        let erased = rec("erase");
+        let key = PartitionKey::derive(&erased).expect("key");
+        sink.emit(erased);
+
+        sink.flush_partition(&key, "test").expect("flush");
+
+        assert_eq!(sink.buffered_partitions(), 0);
+        assert_eq!(sink.buffered_bytes(), 0);
     }
 
     #[test]

@@ -2019,6 +2019,7 @@ receiver:
       replication_factor: ${env:L80}
       tail_replicas: ${env:L81}
       tail_clients: ${env:L82}
+      erase_clients: ${env:L97}
       tls:
         cert_file: ${env:L83}
         key_file: ${env:L84}

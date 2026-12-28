@@ -11,7 +11,7 @@ use super::*;
 /// What a sweep runs against: the store, the candidate policy, the RFC 0022
 /// promoted attribute set rewrites re-project under (§3.2/§3.4), and, with
 /// the graph configured, its RFC 0047 §3.3 emitter.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SweepTarget {
     /// The store to sweep.
     pub store: Store,
@@ -22,6 +22,25 @@ pub struct SweepTarget {
     /// The graph emitter fed from every row the sweep rewrites.
     #[cfg(feature = "openfga")]
     pub emitter: Option<Arc<GraphEmitter>>,
+    /// Run around each erasure's rewrite: the replicated WAL's erasure
+    /// entries (RFC 0065 §6.7).
+    #[cfg(feature = "openfga")]
+    pub erasure_fence: Option<SharedErasureFence>,
+}
+
+impl std::fmt::Debug for SweepTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut target = f.debug_struct("SweepTarget");
+        target
+            .field("store", &self.store)
+            .field("policy", &self.policy)
+            .field("promoted", &self.promoted);
+        #[cfg(feature = "openfga")]
+        target
+            .field("emitter", &self.emitter)
+            .field("erasure_fence", &self.erasure_fence.is_some());
+        target.finish()
+    }
 }
 
 impl SweepTarget {
@@ -35,7 +54,19 @@ impl SweepTarget {
             promoted,
             #[cfg(feature = "openfga")]
             emitter: None,
+            #[cfg(feature = "openfga")]
+            erasure_fence: None,
         }
+    }
+
+    /// Run `fence` around each erasure's rewrite (RFC 0065 §6.7): the
+    /// replicated WAL's erasure entries, before the rewrite and once it
+    /// confirms.
+    #[cfg(feature = "openfga")]
+    #[must_use]
+    pub fn with_erasure_fence(mut self, fence: SharedErasureFence) -> Self {
+        self.erasure_fence = Some(fence);
+        self
     }
 
     /// Feed the RFC 0047 §3.3 graph from every row the sweep rewrites, and
@@ -97,6 +128,15 @@ impl Compactor {
     #[must_use]
     pub fn with_graph_emitter(mut self, emitter: Arc<GraphEmitter>) -> Self {
         self.target = self.target.with_emitter(emitter);
+        self
+    }
+
+    /// Run `fence` around each erasure's rewrite: the replicated WAL's
+    /// erasure entries (RFC 0065 §6.7).
+    #[cfg(feature = "openfga")]
+    #[must_use]
+    pub fn with_erasure_fence(mut self, fence: SharedErasureFence) -> Self {
+        self.target = self.target.with_erasure_fence(fence);
         self
     }
 
@@ -311,7 +351,10 @@ fn sweep_deriving(
     let mut hooks = SweepHooks {
         observe: observe.as_mut().map(|f| f as &mut SweepObserver<'_>),
         erasure_match: erasure_match.as_ref().map(|f| f as &ErasureMatch<'_>),
-        erasure_fence: None,
+        erasure_fence: target
+            .erasure_fence
+            .as_deref()
+            .map(|f| f as &ErasureFence<'_>),
         gauges,
     };
     let result = run_sweep_committing(

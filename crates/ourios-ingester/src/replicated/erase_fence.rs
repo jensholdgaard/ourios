@@ -14,7 +14,9 @@ use tokio::runtime::Handle;
 use super::layout::{LAYOUT_KEY, VotingLayout};
 use super::raft::transport::Peers;
 use super::raft::transport::erase::{EraseRequest, Outcome};
-use crate::compactor::ErasureRequest;
+use std::sync::Arc;
+
+use crate::compactor::{ErasureRequest, SharedErasureFence};
 
 /// Where a compactor's erasure entries go, and what they name.
 pub struct EraseFence {
@@ -122,6 +124,25 @@ impl EraseFence {
     }
 }
 
+/// The fence of a compactor without `compaction.wal` (RFC 0065 §3.8): on
+/// a store that holds a replicated WAL's layout every erasure stays
+/// pending, its error naming the missing section, since the rewrite alone
+/// does not stop a tail replica serving the rows; on any other store it
+/// holds.
+#[must_use]
+pub fn unconfigured(store: Store) -> SharedErasureFence {
+    Arc::new(
+        move |_: &ErasureRequest| match store.get_blocking_opt(LAYOUT_KEY) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(format!(
+                "the store holds a replicated WAL ({LAYOUT_KEY}), and compaction.wal is not \
+             configured: without erasure entries its tail replicas keep serving the rows"
+            )),
+            Err(e) => Err(format!("{LAYOUT_KEY} could not be read: {e}")),
+        },
+    )
+}
+
 /// The next voter to try: the hinted one if it is a voter not yet passed
 /// over, else the first voter not yet passed over.
 fn next(voters: &[String], hinted: Option<String>, passed: &[String]) -> Option<String> {
@@ -129,4 +150,46 @@ fn next(voters: &[String], hinted: Option<String>, passed: &[String]) -> Option<
     hinted
         .filter(|node| voters.contains(node) && fresh(node))
         .or_else(|| voters.iter().find(|v| fresh(v)).cloned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use ourios_parquet::Store;
+
+    use super::unconfigured;
+    use crate::compactor::{ErasurePhase, ErasureRequest};
+    use crate::replicated::layout::{LAYOUT_KEY, VotingLayout};
+
+    fn request() -> ErasureRequest {
+        ErasureRequest {
+            tenant: "acme".to_owned(),
+            conversation_id: "c-1".to_owned(),
+            marker: "erasure/tenant_id=acme/conversation=c-1".to_owned(),
+            phase: ErasurePhase::Rows,
+            requested_at_unix_nanos: 1,
+        }
+    }
+
+    /// RFC 0065 §3.8: without `compaction.wal`, an erasure on a store that
+    /// holds a replicated WAL stays pending, naming the missing section; on
+    /// a store without one, the fence holds.
+    #[test]
+    fn without_compaction_wal_only_a_replicated_store_holds_erasures_back() {
+        let store = Store::in_memory();
+        let fence = unconfigured(store.clone());
+        assert_eq!(fence(&request()), Ok(()), "no replicated WAL");
+
+        let layout = VotingLayout::new(["n0"], NonZeroU32::new(1).expect("one"), 1);
+        store
+            .put_blocking(LAYOUT_KEY, layout.encode().expect("encode"))
+            .expect("layout");
+        let held = fence(&request());
+        assert!(
+            held.as_ref()
+                .is_err_and(|why| why.contains("compaction.wal")),
+            "{held:?}"
+        );
+    }
 }

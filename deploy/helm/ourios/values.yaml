@@ -362,6 +362,17 @@ compactor:
   enabled: true
   # Sweep cadence (OURIOS_COMPACTION_INTERVAL_SECS), used only by this compactor.
   intervalSecs: 300
+  # The replicated WAL's erasure entries (RFC 0065 §3.8, §6.7). With
+  # receiver.wal.backend replicated, an erasure is done only once the
+  # compactor has proposed it to the voters, before and after its rewrite.
+  # existingSecret is a kubernetes.io/tls Secret holding the compactor's
+  # client certificate: it must chain to receiver.wal.replicated.tls.clientCA,
+  # whose CA it also verifies the voters with, and its identity must be in
+  # receiver.wal.replicated.eraseClients. Unset, the compactor still compacts,
+  # but leaves every erasure pending with an error naming compaction.wal.
+  wal:
+    tls:
+      existingSecret: ""
   # Optional role-scoped ServiceAccount (see receiver.serviceAccount). The
   # compactor is the only role whose IAM role holds s3:DeleteObject, scoped
   # to data/*, erasure/* and backfill/*: never miner/*, which every role's

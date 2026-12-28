@@ -754,6 +754,26 @@ check "RFC0065.37: erase_clients are the compactor identities" \
   "$(replicated_leaf erase_clients \
        --set 'receiver.wal.replicated.eraseClients[0]=spiffe://cluster/compactor-a' \
        --set 'receiver.wal.replicated.eraseClients[1]=spiffe://cluster/compactor-b' | tr -d '"')"
+compaction_wal_leaf() {
+  role_config compactor "${replicated_args[@]}" "${@:2}" \
+    | sed -n "s/^ *$1: //p"
+}
+check "RFC0065 §3.8: no compaction.wal without the compactor's certificate" \
+  "" "$(role_config compactor "${replicated_args[@]}" | grep -c '^  wal:' | grep -v '^0$')"
+check "RFC0065 §3.8: compaction.wal.peers are the voters" \
+  "$(replicated_leaf peers)" \
+  "$(compaction_wal_leaf peers --set compactor.wal.tls.existingSecret=compactor-tls)"
+check "RFC0065 §3.8: the compactor's CA is the replicas' client CA" \
+  '"/etc/ourios-tls/replication-client-ca/ca.crt"' \
+  "$(compaction_wal_leaf client_ca_file --set compactor.wal.tls.existingSecret=compactor-tls)"
+check "RFC0065.37: the compactor mounts its certificate and the client CA" \
+  "compactor-tls peer-ca " \
+  "$(helm template t "$CHART" --show-only templates/compactor-deployment.yaml "${replicated_args[@]}" \
+       --set compactor.wal.tls.existingSecret=compactor-tls \
+     | sed -n 's/^ *secretName: "\(.*\)"$/\1/p' | tr '\n' ' ')"
+check_fails "RFC0065 §3.8: compactor.wal with the local WAL is refused" \
+  "receiver.wal.backend is not replicated" \
+  --set compactor.wal.tls.existingSecret=compactor-tls
 check "RFC0065.17: scaling the tail pool changes tail_peers only (B24)" \
   "$(replicated_leaf peers)" "$(replicated_leaf peers --set walTail.replicas=2)"
 check "RFC0065.17: and tail_peers names every tail replica once scaled" \
@@ -826,6 +846,11 @@ check "the local backend renders no tail StatefulSet" "" \
 # would. Regenerated with UPDATE_GOLDEN=1, as the default render is.
 REPLICATED_GOLDEN="$(dirname "${BASH_SOURCE[0]}")/testdata/replicated-config.yaml"
 check_golden "$REPLICATED_GOLDEN" role_config receiver "${replicated_args[@]}"
+# And the compactor's, with its erasure-entry certificate: the server-side
+# test the_charts_compactor_proposes_to_the_voters resolves it.
+COMPACTOR_GOLDEN="$(dirname "${BASH_SOURCE[0]}")/testdata/compactor-wal-config.yaml"
+check_golden "$COMPACTOR_GOLDEN" role_config compactor "${replicated_args[@]}" \
+  --set compactor.wal.tls.existingSecret=compactor-tls
 
 check_fails "RFC0065.17: the replicated backend needs the S3 store" \
   "receiver.wal.backend replicated needs storage.backend s3" \

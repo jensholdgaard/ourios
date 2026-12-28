@@ -401,6 +401,45 @@ fn rfc0065_17_the_chart_renders_the_replicated_shape() {
     ));
 }
 
+/// RFC 0065 §3.8: the chart's compactor, given its erasure-entry
+/// certificate (pinned by `deploy/helm/render-tests.sh` as
+/// `testdata/compactor-wal-config.yaml`), resolves a `compaction.wal`
+/// naming the receivers the replicated render makes voters, its client
+/// certificate verified by the replicas' client CA.
+#[test]
+fn the_charts_compactor_proposes_to_the_voters() {
+    let rendered = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/helm/testdata/compactor-wal-config.yaml"),
+    )
+    .expect("the pinned render");
+    let file = parse(&rendered, &|_| None).expect("parses");
+    let config = server_config_from_file(&file).expect("resolves");
+
+    assert!(config.compaction_enabled);
+    let wal = config.compaction_wal.expect("compaction.wal");
+    let peers: Vec<_> = wal
+        .peers
+        .iter()
+        .map(|peer| format!("{}={}:{}", peer.id, peer.host, peer.port))
+        .collect();
+    assert_eq!(
+        peers,
+        (0..3)
+            .map(|i| format!(
+                "t-ourios-receiver-{i}=t-ourios-receiver-{i}.t-ourios-receiver-headless.default.svc.\
+                 cluster.local:4320"
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        wal.tls.client_ca_file.as_deref(),
+        Some(std::path::Path::new(
+            "/etc/ourios-tls/replication-client-ca/ca.crt"
+        ))
+    );
+}
+
 /// RFC 0065 §3.8: a querier configured with `querier.tail` builds its tail
 /// client at start, so a client certificate it cannot load refuses the
 /// start, naming the section, rather than failing every query later.

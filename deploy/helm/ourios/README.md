@@ -849,6 +849,7 @@ is intentionally out of scope. Tune the cadence via `compactor.intervalSecs`.
 | `querier.defaultWindowSecs` | `3600` | Default look-back for a query with no `range(...)`. |
 | `compactor.enabled` | `true` | Dedicated singleton compactor Deployment. Setting `false` **fails render** (the only sweeper — hazard #4). |
 | `compactor.intervalSecs` | `300` | Compaction sweep cadence (used only by the dedicated compactor). |
+| `compactor.wal.tls.existingSecret` | `""` | With `receiver.wal.backend: replicated`, a `kubernetes.io/tls` Secret holding the compactor's client certificate for `Erase` (RFC 0065 §3.8). It must chain to `receiver.wal.replicated.tls.clientCA`, which also verifies the voters, and its identity must be in `eraseClients`. Unset, the compactor still compacts but leaves every erasure pending, naming `compaction.wal`. Refused with the local WAL. |
 | `serviceAccount.create` / `.automount` / `.name` | `true` / `true` / `""` | The shared ServiceAccount, used by every role without its own. |
 | `serviceAccount.annotations` | `{}` | AWS EKS IRSA `eks.amazonaws.com/role-arn` goes here (alternative to `storage.s3.existingSecret`). One identity for all roles — prefer the per-role split. |
 | `<role>.serviceAccount.create` | `false` | Role-scoped ServiceAccount for `receiver`/`querier`/`compactor` — the least-privilege IAM seam ("Per-role IAM" above). `false` falls back to the shared `serviceAccount`. |

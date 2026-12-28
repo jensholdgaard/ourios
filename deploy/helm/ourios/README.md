@@ -415,7 +415,7 @@ cleanly:
 | --------- | ----------------------------------------------------------------------------------------------------------- | ------------- |
 | querier   | `GetObject` on `data/*`, `audit/*`; `ListBucket` for `data/*`, `audit/*` (see cache note)                    | no            |
 | receiver  | `PutObject` on `data/*`, `audit/*`, `miner/*`; `GetObject` on `miner/*`; `ListBucket` for `miner/*`; for a bootstrap only, `ListBucket` and reads on `data/` and `audit/` (see below); with the replicated WAL, `GetObject` and `PutObject` on `wal/*` and `DeleteObject` on `wal/log_ids.json` only (see below) | `wal/log_ids.json` only, replicated WAL |
-| compactor | `GetObject`, `PutObject`, `DeleteObject` on `data/*`, `erasure/*`, `backfill/*`; `PutObject` on `audit/*`; `ListBucket` for `data/*`, `erasure/*`, `backfill/*`; `GetObject` on `wal/replicated/cluster.json` only (see below) | **only one** |
+| compactor | `GetObject`, `PutObject`, `DeleteObject` on `data/*`, `erasure/*`, `backfill/*`; `PutObject` on `audit/*`; `ListBucket` for `data/*`, `erasure/*`, `backfill/*`; `GetObject` on `wal/replicated/cluster.json` and `ListBucket` for `wal/replicated/` only (see below) | **only one** |
 
 Every key lives under one of six top-level prefixes, each written by one
 role:
@@ -703,7 +703,12 @@ delete, scoped to the prefixes it deletes in and never `miner/`:
       "Resource": "arn:aws:s3:::<bucket>",
       "Condition": {
         "StringLike": {
-          "s3:prefix": ["<prefix>/data/*", "<prefix>/erasure/*", "<prefix>/backfill/*"]
+          "s3:prefix": [
+            "<prefix>/data/*",
+            "<prefix>/erasure/*",
+            "<prefix>/backfill/*",
+            "<prefix>/wal/replicated/"
+          ]
         }
       }
     },
@@ -716,14 +721,16 @@ delete, scoped to the prefixes it deletes in and never `miner/`:
 }
 ```
 
-Before each erasure the compactor reads the replicated WAL's voting
+Before each erasure the compactor looks for the replicated WAL's voting
 layout, `wal/replicated/cluster.json` (RFC 0065 §3.8): it names the voters
-`compaction.wal` proposes the erasure entries to, and on a store without
-`compaction.wal` its presence holds the erasure pending. The read is
-needed with the local WAL too, where the object is absent: S3 answers a
-denied read with AccessDenied whether or not the object exists, and a
-denied read leaves the erasure pending. It is read-only; the compactor
-never writes or deletes under `wal/`.
+`compaction.wal` proposes the erasure entries to, and without
+`compaction.wal` its presence holds the erasure pending. A compactor
+without `compaction.wal` finds it by listing `wal/replicated/` one level
+deep, which the `ListBucket` grant allows for exactly that prefix (S3
+tells a caller a key is absent only if it may list it); one with
+`compaction.wal` reads it. The listing grant is needed with the local WAL too,
+where the object is absent: a denied listing leaves every erasure pending.
+Neither writes or deletes anything under `wal/`.
 
 The querier's, with the optional template-map cache grant. The
 `wal/replicated/` read is for the replicated backend, whose layout,

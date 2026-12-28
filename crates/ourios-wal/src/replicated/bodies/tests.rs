@@ -205,6 +205,8 @@ fn a_build_below_their_kinds_encodes_neither() {
 /// A build that applies published entries but not erasures reads and
 /// writes the one and refuses the other both ways (§6.5).
 #[test]
+#[ignore = "superseded: the build reads and writes the erasure kind, 0x06, from the slice that \
+            applies it; see a_build_that_applies_erasures_reads_and_writes_both_kinds"]
 fn a_build_below_the_erasure_kind_neither_reads_nor_writes_it() {
     use super::super::{EntryBody, RaftLogId, ReplicatedRecord};
 
@@ -229,4 +231,31 @@ fn a_build_below_the_erasure_kind_neither_reads_nor_writes_it() {
         Err(unknown.clone())
     );
     assert_eq!(record(erasure).encode(), Err(unknown));
+}
+
+/// A build that applies erasures reads and writes both variable kinds, and
+/// refuses the next kind both ways (§6.5).
+#[test]
+fn a_build_that_applies_erasures_reads_and_writes_both_kinds() {
+    use super::super::{EntryBody, RaftLogId, ReplicatedRecord};
+
+    let record = |entry: Control| ReplicatedRecord::Entry {
+        log_id: RaftLogId { term: 1, index: 1 },
+        body: EntryBody::Control(entry),
+    };
+    for entry in [
+        Control::Published(published(vec![run(1, 0, 1)])),
+        Control::Erasure(erasure("attr.c", "v")),
+    ] {
+        assert_eq!(Control::from_bytes(&entry.to_bytes()), Ok(entry.clone()));
+        assert!(record(entry).encode().is_ok());
+    }
+    let mut next = Control::Erasure(erasure("attr.c", "v")).to_bytes();
+    next[0] = KIND_ERASURE + 1;
+    assert_eq!(
+        Control::from_bytes(&next),
+        Err(ReplicatedRecordError::UnknownControlKind {
+            found: KIND_ERASURE + 1
+        })
+    );
 }

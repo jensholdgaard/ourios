@@ -111,6 +111,7 @@ impl Follow {
             cut: Some(at.index),
             assigned: state.flusher,
             published: None,
+            erased: None,
         };
         let keep = move || keeping.keep(at.index, &Mined::default(), &applying);
         tokio::task::spawn_blocking(keep).await.ok()?;

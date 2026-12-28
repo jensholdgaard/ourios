@@ -45,8 +45,9 @@ pub struct Publication {
     /// is no longer here to flush.
     discards: AtomicU64,
     /// The erasure entries the replica applied, whose matching rows no
-    /// file written from now on holds (RFC 0065 §6.7).
-    erased: Mutex<Erasures>,
+    /// file written from now on holds (RFC 0065 §6.7): the record sink's
+    /// write filter reads it at every write.
+    erased: Arc<Mutex<Erasures>>,
 }
 
 impl Publication {
@@ -57,7 +58,16 @@ impl Publication {
     pub fn new(log: u32, records: ParquetRecordSink, events: SharedParquetAuditSink) -> Self {
         let barrier = events.clone();
         let quarantine = events.clone();
+        let erased: Arc<Mutex<Erasures>> = Arc::default();
+        let filter = Arc::clone(&erased);
         let records = records
+            // A record already drained when an erasure applies, or handed
+            // back for a retry, is checked again when it is written.
+            .with_write_filter(Arc::new(move |record: &MinedRecord| {
+                record
+                    .ingest_position
+                    .is_some_and(|position| lock_recover(&filter).matches(record, position.seq))
+            }))
             // Flushing, not `settled`: no encode worker is on this path,
             // and a handoff must not leave rows past the ceiling while its
             // own events wait for a drain the handoff excludes.
@@ -72,7 +82,7 @@ impl Publication {
             handoff: Mutex::new(true),
             writing: Mutex::new(()),
             discards: AtomicU64::new(0),
-            erased: Mutex::default(),
+            erased,
         }
     }
 
@@ -116,7 +126,9 @@ impl Publication {
         for event in audit {
             events.emit(event.clone());
         }
-        let erased = lock_recover(&self.erased);
+        // A snapshot, not the lock: an inline flush below runs the record
+        // sink's write filter, which takes it.
+        let erased = lock_recover(&self.erased).clone();
         for row in rows {
             if !erased.hides(row) {
                 self.coordinator.emit_published(self.stamped(row));
@@ -127,13 +139,16 @@ impl Publication {
     /// Keep the rows `current`, the erasure entries the replica applied,
     /// match out of every file published from now on (RFC 0065 §6.7).
     pub(in crate::replicated::raft) fn erase(&self, current: &Erasures) {
-        // Under the handoff, so no step hands rows over between the two.
-        let _handoff = lock_recover(&self.handoff);
-        let mut erased = lock_recover(&self.erased);
-        if *erased == *current {
-            return;
-        }
-        current.clone_into(&mut erased);
+        let erased = {
+            let mut erased = lock_recover(&self.erased);
+            if *erased == *current {
+                return;
+            }
+            current.clone_into(&mut erased);
+            current.clone()
+        };
+        // The write filter already keeps them out of every file; dropping
+        // them now releases what they hold in the buffers.
         if !erased.is_empty() {
             self.coordinator.record().drop_matching(|record| {
                 record

@@ -11,8 +11,8 @@ use tonic::codegen::{BoxFuture, http};
 use super::super::tail::{self, Clients, TailTarget};
 use super::super::trace::{Call, Tracing};
 use super::super::{
-    APPEND, FORWARD, IDENTIFY, INSTALL_SNAPSHOT, PRE_VOTE, PROPOSE, READ_INDEX, STREAM_APPEND,
-    TAIL, TAIL_SCAN, VOTE,
+    APPEND, ERASE, FORWARD, IDENTIFY, INSTALL_SNAPSHOT, PRE_VOTE, PROPOSE, READ_INDEX,
+    STREAM_APPEND, TAIL, TAIL_SCAN, VOTE,
 };
 
 /// A node's tail target, and who may call it.
@@ -91,6 +91,7 @@ fn method_of(path: &str) -> Option<&'static str> {
         STREAM_APPEND,
         FORWARD,
         PROPOSE,
+        ERASE,
         READ_INDEX,
         IDENTIFY,
         TAIL,

@@ -172,3 +172,57 @@ async fn the_first_erasure_waits_for_every_member_to_read_its_kind() {
     assert!(matches!(admitted, Outcome::Accepted { .. }), "{admitted:?}");
     cluster.shutdown().await;
 }
+
+/// RFC 0065 §6.8 check 5: a request past its rows phase appends nothing,
+/// even with its marker's current write time, before kind 0x06 is in the
+/// log and after: an erasure already done appends nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_past_its_rows_phase_appends_nothing() {
+    let (cluster, leader, store, layout) = erasing().await;
+    let tenant = tenant_in(&layout, GROUP);
+    let log = cluster.node(leader).host.log(GROUP).expect("hosted");
+    let tuples_phase = |conversation: &str| {
+        let marker = crate::compactor::erasure_marker_key(&tenant, conversation);
+        store
+            .put_blocking(&marker, br#"{"phase":"tuples"}"#.to_vec())
+            .expect("advance");
+        let advanced = pending_erasure(&store, &tenant, conversation)
+            .expect("read")
+            .expect("still requested");
+        Erasure {
+            request: advanced.requested_at_unix_nanos,
+            tenant: tenant.clone(),
+            column: "attr.gen_ai.conversation.id".to_owned(),
+            value: conversation.to_owned(),
+        }
+    };
+
+    requested(&store, &tenant, "c-1");
+    let done = tuples_phase("c-1");
+    let before = erase(&cluster, leader, EraseRequest::of(GROUP, done)).await;
+    assert_eq!(before, Outcome::NotPending, "before 0x06 is in the log");
+    assert!(
+        !log_holds_an_erasure(log),
+        "nothing appended for a done request"
+    );
+
+    let pending = requested(&store, &tenant, "c-2");
+    let accepted = erase(&cluster, leader, EraseRequest::of(GROUP, pending)).await;
+    assert!(matches!(accepted, Outcome::Accepted { .. }), "{accepted:?}");
+    let done = tuples_phase("c-2");
+    let after = erase(&cluster, leader, EraseRequest::of(GROUP, done)).await;
+    assert_eq!(after, Outcome::NotPending, "after 0x06 is in the log");
+    cluster.shutdown().await;
+}
+
+/// Whether `log` holds any erasure entry.
+fn log_holds_an_erasure(log: &super::super::super::log_store::GroupLogReader) -> bool {
+    (0..1_000).any(|index| {
+        log.entry(index).is_some_and(|entry| {
+            matches!(
+                entry.payload,
+                openraft::EntryPayload::Normal(GroupEntry::Control(Control::Erasure(_)))
+            )
+        })
+    })
+}

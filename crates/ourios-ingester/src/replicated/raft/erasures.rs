@@ -71,7 +71,8 @@ async fn erase(hosted: &Hosted, checks: &Checks, erasing: Erasing) -> Result<Log
     let _changing = hosted.hold_kinds().await;
     match hosted.gate(Erasure::KIND).await {
         Gate::Reads => {}
-        Gate::Held(_) => return Err(Refusal::KindUnsupported),
+        // A node deposed while it waited answers with the leader it knows.
+        Gate::Held(_) => return leads(hosted).and(Err(Refusal::KindUnsupported)),
         Gate::Deposed => return leads(hosted).and(Err(Refusal::NotLeader { leader: None })),
     }
     // The gate's round awaited the members: check the leadership again.

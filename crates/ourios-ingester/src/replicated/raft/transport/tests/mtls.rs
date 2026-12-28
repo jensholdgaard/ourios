@@ -701,3 +701,39 @@ async fn serving_the_tail_keeps_the_erase_clients() {
         "{erased:?}"
     );
 }
+
+/// A certificate both lists name holds neither role: each restricts it to
+/// its own calls, so it may neither erase nor read the tail (RFC 0065
+/// §6.8's "nothing else").
+#[tokio::test]
+async fn a_certificate_in_both_roles_may_do_neither() {
+    use super::super::erase::Outcome as EraseOutcome;
+    use super::super::tail::{Outcome as TailOutcome, TailQuery};
+
+    const BOTH: &str = "spiffe://cluster/both";
+    let ca = Ca::new();
+    let dir = TempDir::new().expect("temp");
+    let server = ReplicationServer::<GroupSm>::default();
+    server.serve_erasures(Arc::new(Appends));
+    server.serve_tails(Arc::new(Fixed), Clients::only([BOTH]));
+    server.admit_erase_clients(Clients::only([BOTH]));
+    let (incoming, addr) = bind();
+    let _serving = serve_tls(server, incoming, &ca.node(dir.path(), "voter"));
+    let both = Peers::mutual_tls(&ca.client(dir.path(), "both", BOTH))
+        .expect("peers")
+        .with_addresses([("v".to_owned(), addr.to_string())]);
+
+    let erased = both
+        .erase("v", an_erasure(), Duration::from_millis(500))
+        .await;
+    assert_eq!(erased, EraseOutcome::Denied);
+    let query = TailQuery {
+        group: 0,
+        tenant: "acme".to_owned(),
+        from: 0,
+    };
+    assert_eq!(
+        both.tail("v", query, Duration::from_secs(5)).await,
+        TailOutcome::Denied
+    );
+}

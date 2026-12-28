@@ -60,8 +60,6 @@ pub(crate) fn plan(
         raft_timings,
         ..
     } = replicated;
-    let ids =
-        |peers: &[Peer]| -> Vec<String> { peers.iter().map(|peer| peer.id.clone()).collect() };
     let layout = VotingLayout::new(ids(peers), *groups, replication_factor.voters());
     let placed = placement(
         &TailPool::new(ids(tail_peers), tail_replicas.get()),
@@ -112,6 +110,11 @@ pub(crate) fn plan(
         background,
         mined,
     })
+}
+
+/// The `node_id`s of `peers`, in order.
+fn ids(peers: &[Peer]) -> Vec<String> {
+    peers.iter().map(|peer| peer.id.clone()).collect()
 }
 
 /// Each of the `groups`' tail replicas, in placement order.

@@ -1,6 +1,7 @@
 //! The server's gate (RFC0065.13): what it makes of each call from who
 //! the caller's certificate names, before anything of it is decoded.
 
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::sync::Arc;
 
@@ -62,11 +63,9 @@ impl Tails {
         };
         let identities = tail::client_identities(request);
         match method {
-            TAIL | TAIL_SCAN if self.clients.admits(&identities) => {
-                Gated::Tail(self.target.clone())
-            }
+            TAIL | TAIL_SCAN if self.reads_tail(&identities) => Gated::Tail(self.target.clone()),
             TAIL | TAIL_SCAN => Gated::Refused(method, tail::denied()),
-            ERASE if self.erasers.admits(&identities) => Gated::Pass,
+            ERASE if self.erases(&identities) => Gated::Pass,
             ERASE => Gated::Refused(
                 method,
                 Status::permission_denied("only an erase client may erase"),
@@ -81,6 +80,21 @@ impl Tails {
             ),
             _ => Gated::Pass,
         }
+    }
+}
+
+impl Tails {
+    /// Whether a caller whose certificate names `identities` may read the
+    /// tail: a tail client the erase clients do not also name, since each
+    /// role restricts its holder to its own calls.
+    fn reads_tail(&self, identities: &BTreeSet<String>) -> bool {
+        self.clients.admits(identities) && !self.erasers.lists(identities)
+    }
+
+    /// Whether it may call `Erase`: an erase client the tail clients do
+    /// not also name.
+    fn erases(&self, identities: &BTreeSet<String>) -> bool {
+        self.erasers.admits(identities) && !self.clients.lists(identities)
     }
 }
 

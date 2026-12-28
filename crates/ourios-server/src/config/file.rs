@@ -487,6 +487,10 @@ pub struct ReplicatedWalSection {
     pub tail_replicas: Option<String>,
     #[serde(deserialize_with = "scalar_opt")]
     pub tail_clients: Option<String>,
+    /// `erase_clients` (RFC 0065 §3.8): the compactors' certificate
+    /// identities allowed to call `Erase`; unset admits no one.
+    #[serde(deserialize_with = "scalar_opt")]
+    pub erase_clients: Option<String>,
     #[serde(deserialize_with = "scalar_opt")]
     pub heartbeat_interval_ms: Option<String>,
     #[serde(deserialize_with = "scalar_opt")]
@@ -1075,6 +1079,7 @@ impl WalSection {
         substitute(&mut replicated.replication_factor, lookup)?;
         substitute(&mut replicated.tail_replicas, lookup)?;
         substitute(&mut replicated.tail_clients, lookup)?;
+        substitute(&mut replicated.erase_clients, lookup)?;
         substitute(&mut replicated.heartbeat_interval_ms, lookup)?;
         substitute(&mut replicated.election_timeout_min_ms, lookup)?;
         substitute(&mut replicated.election_timeout_max_ms, lookup)?;

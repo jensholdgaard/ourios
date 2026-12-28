@@ -98,7 +98,7 @@ pub(crate) fn plan(
         },
         retry: LOCK_RETRY,
         tail_clients: replicated.tail_clients.clone(),
-        erase_clients: Vec::new(),
+        erase_clients: replicated.erase_clients.clone(),
     };
     let background = Background {
         store: config.store.clone(),

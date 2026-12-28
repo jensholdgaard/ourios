@@ -17,6 +17,15 @@ use crate::receiver::ReceiverConfig;
 /// A CA and a peer certificate it signed, written under `dir`, as the
 /// `tls:` block of a replicated config.
 fn peer_tls(dir: &Path) -> String {
+    let (cert, key, ca) = certificates(dir);
+    format!(
+        "      tls:\n        cert_file: {cert}\n        key_file: {key}\n        client_ca_file: {ca}\n"
+    )
+}
+
+/// A CA and a certificate it signed, written under `dir`: the
+/// certificate's, its key's and the CA's paths.
+fn certificates(dir: &Path) -> (String, String, String) {
     let mut params = CertificateParams::new(Vec::<String>::new()).expect("params");
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca_key = KeyPair::generate().expect("key");
@@ -32,13 +41,10 @@ fn peer_tls(dir: &Path) -> String {
         std::fs::write(&path, pem).expect("write");
         path.display().to_string()
     };
-    let (cert, key, ca) = (
+    (
         write("peer.crt", leaf.pem()),
         write("peer.key", key.serialize_pem()),
         write("ca.crt", ca.pem()),
-    );
-    format!(
-        "      tls:\n        cert_file: {cert}\n        key_file: {key}\n        client_ca_file: {ca}\n"
     )
 }
 
@@ -148,4 +154,67 @@ fn a_tail_replica_hosts_its_placed_groups_and_mines_them() {
         crate::receiver::AUDIT_SINK_CEILING_EVENTS
     );
     assert!(planned.mined.is_some());
+}
+
+/// RFC 0065 §3.8: with `compaction.wal` the compactor's fence proposes
+/// through the voters, so on a store without a voting layout it cannot
+/// commit, where the fence of a compactor without the section holds; a
+/// client certificate that cannot load refuses the start, naming the
+/// section.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_compactors_fence_follows_compaction_wal() {
+    use ourios_ingester::compactor::{ErasurePhase, ErasureRequest};
+    use ourios_server::config::wal::{CompactionWal, Peer};
+    use ourios_serving::tls::{TlsMinVersion, TlsSettings};
+
+    let dir = tempfile::TempDir::new().expect("temp");
+    let store = Store::in_memory();
+    let column = "attr.gen_ai.conversation.id".to_owned();
+    let request = ErasureRequest {
+        tenant: "acme".to_owned(),
+        conversation_id: "c-1".to_owned(),
+        marker: "erasure/tenant_id=acme/conversation=c-1".to_owned(),
+        phase: ErasurePhase::Rows,
+        requested_at_unix_nanos: 1,
+    };
+    let (cert, key, ca) = certificates(dir.path());
+    let wal = |cert: String| CompactionWal {
+        peers: vec![Peer {
+            id: "receiver-0".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 1,
+        }],
+        tls: TlsSettings {
+            cert_file: cert.into(),
+            key_file: key.clone().into(),
+            client_ca_file: Some(ca.clone().into()),
+            min_version: TlsMinVersion::V1_2,
+            reload_interval: None,
+        },
+    };
+
+    let unconfigured = super::erasure_fence(None, store.clone(), column.clone()).expect("builds");
+    let configured =
+        super::erasure_fence(Some(&wal(cert)), store.clone(), column.clone()).expect("builds");
+    let missing = dir.path().join("missing.crt").display().to_string();
+    let refused = super::erasure_fence(Some(&wal(missing)), store, column);
+
+    let (unconfigured, configured) =
+        tokio::task::spawn_blocking(move || (unconfigured(&request), configured(&request)))
+            .await
+            .expect("fences run");
+    assert_eq!(unconfigured, Ok(()), "no replicated WAL in the store");
+    assert!(
+        configured
+            .as_ref()
+            .is_err_and(|why| why.contains("is not in the store")),
+        "{configured:?}"
+    );
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|why| why.contains("compaction.wal.tls")),
+        "refused: {}",
+        refused.is_err()
+    );
 }

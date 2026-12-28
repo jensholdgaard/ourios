@@ -52,6 +52,9 @@ pub struct ServerConfig {
     pub compaction_enabled: bool,
     /// How often the compaction daemon sweeps (when enabled).
     pub compaction_interval: Duration,
+    /// `compaction.wal.*` (RFC 0065 §3.8), resolved only when compaction is
+    /// enabled; `None` writes no erasure entries.
+    pub compaction_wal: Option<crate::config::wal::CompactionWal>,
     /// The OTLP receiver role, if enabled (RFC 0003 §9).
     pub receiver: Option<ReceiverParams>,
     /// The querier role, if enabled (RFC 0016).
@@ -164,6 +167,10 @@ pub struct CompactionInputs<'a> {
     /// `OURIOS_COMPACTION_INTERVAL_SECS` / `compaction.interval_secs`
     /// (default [`DEFAULT_COMPACTION_INTERVAL_SECS`]).
     pub interval_secs: Option<&'a str>,
+    /// `OURIOS_COMPACTION_WAL_PEERS` / `compaction.wal.peers` (RFC 0065 §3.8).
+    pub wal_peers: Option<&'a str>,
+    /// `compaction.wal.tls` (config-file only, RFC 0030 §3.1).
+    pub wal_tls: Option<&'a TlsSection>,
 }
 
 /// Raw inputs for [`build_receiver_config`]. TLS sections and the
@@ -348,11 +355,14 @@ pub fn config_from_env() -> Result<ServerConfig, String> {
     let querier = querier_from_env()?;
     let compaction_enabled = std::env::var("OURIOS_COMPACTION_ENABLED").ok();
     let interval_raw = std::env::var("OURIOS_COMPACTION_INTERVAL_SECS").ok();
+    let wal_peers = std::env::var("OURIOS_COMPACTION_WAL_PEERS").ok();
     build_config(
         store,
         CompactionInputs {
             enabled: compaction_enabled.as_deref(),
             interval_secs: interval_raw.as_deref(),
+            wal_peers: wal_peers.as_deref(),
+            wal_tls: None,
         },
         receiver,
         querier, // The promoted set and auth are config-file only (RFC 0022
@@ -450,6 +460,8 @@ pub fn server_config_from_file(file: &FileConfig) -> Result<ServerConfig, String
         CompactionInputs {
             enabled: file.compaction.enabled.as_deref(),
             interval_secs: file.compaction.interval_secs.as_deref(),
+            wal_peers: file.compaction.wal.peers.as_deref(),
+            wal_tls: Some(&file.compaction.wal.tls),
         },
         receiver,
         querier,
@@ -910,10 +922,16 @@ pub fn build_config(
     } else {
         Duration::from_secs(DEFAULT_COMPACTION_INTERVAL_SECS)
     };
+    let compaction_wal = if compaction_enabled {
+        crate::config::wal::build_compaction_wal(compaction.wal_peers, compaction.wal_tls)?
+    } else {
+        None
+    };
     Ok(ServerConfig {
         store,
         compaction_enabled,
         compaction_interval,
+        compaction_wal,
         receiver,
         querier,
         promoted,
@@ -1201,6 +1219,7 @@ compaction:
             CompactionInputs {
                 enabled: None,
                 interval_secs: Some("120"),
+                ..CompactionInputs::default()
             },
             None,
             None,
@@ -1703,6 +1722,7 @@ auth:
             CompactionInputs {
                 enabled: None,
                 interval_secs: None,
+                ..CompactionInputs::default()
             },
             None,
             None,
@@ -1823,6 +1843,7 @@ auth:
             CompactionInputs {
                 enabled: None,
                 interval_secs: Some("60"),
+                ..CompactionInputs::default()
             },
             None,
             None,
@@ -1843,7 +1864,8 @@ auth:
                 local("/store"),
                 CompactionInputs {
                     enabled: None,
-                    interval_secs: Some("0")
+                    interval_secs: Some("0"),
+                    ..CompactionInputs::default()
                 },
                 None,
                 None,
@@ -1858,7 +1880,8 @@ auth:
                 local("/store"),
                 CompactionInputs {
                     enabled: None,
-                    interval_secs: Some("soon")
+                    interval_secs: Some("soon"),
+                    ..CompactionInputs::default()
                 },
                 None,
                 None,
@@ -1881,7 +1904,8 @@ auth:
                     local("/store"),
                     CompactionInputs {
                         enabled: raw,
-                        interval_secs: None
+                        interval_secs: None,
+                        ..CompactionInputs::default()
                     },
                     None,
                     None,
@@ -1905,7 +1929,8 @@ auth:
                     local("/store"),
                     CompactionInputs {
                         enabled: raw,
-                        interval_secs: None
+                        interval_secs: None,
+                        ..CompactionInputs::default()
                     },
                     None,
                     None,
@@ -1929,7 +1954,8 @@ auth:
                     local("/store"),
                     CompactionInputs {
                         enabled: Some("off"),
-                        interval_secs: bad
+                        interval_secs: bad,
+                        ..CompactionInputs::default()
                     },
                     None,
                     None,
@@ -2165,6 +2191,7 @@ auth:
             CompactionInputs {
                 enabled: None,
                 interval_secs: None,
+                ..CompactionInputs::default()
             },
             None,
             None,

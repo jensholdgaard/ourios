@@ -31,7 +31,6 @@ pub const DEFAULT_GROUPS: NonZeroU32 = match NonZeroU32::new(16) {
 pub const DEFAULT_TAIL_REPLICAS: NonZeroUsize = NonZeroUsize::MIN;
 
 const TLS_KEY: &str = "receiver.wal.replicated.tls";
-const QUERIER_TLS_KEY: &str = "querier.tail.tls";
 
 /// The resolved WAL backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +72,16 @@ pub struct QuerierTail {
     pub tail_peers: Vec<Peer>,
     /// Client mTLS; always carries the CA the tail replicas are verified
     /// against.
+    pub tls: TlsSettings,
+}
+
+/// Resolved `compaction.wal.*`: the voters a compactor proposes its
+/// erasure entries to and its client certificate. The voting layout comes
+/// from the store, not from here (RFC 0065 §3.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionWal {
+    pub peers: Vec<Peer>,
+    /// Client mTLS; always carries the CA the voters are verified against.
     pub tls: TlsSettings,
 }
 
@@ -255,6 +264,12 @@ const QUERIER: Scope = Scope {
     required_when: "querier.tail.tls is set",
 };
 
+const COMPACTION: Scope = Scope {
+    key: "compaction.wal",
+    env: "OURIOS_COMPACTION_WAL_",
+    required_when: "compaction.wal.tls is set",
+};
+
 /// One leaf of a [`Scope`]: its YAML key and the suffix of its env
 /// variable, which every error names together.
 #[derive(Clone, Copy)]
@@ -277,6 +292,11 @@ const TAIL_PEERS: Leaf = Leaf {
 const QUERIER_TAIL_PEERS: Leaf = Leaf {
     scope: &QUERIER,
     field: "tail_peers",
+    env: "PEERS",
+};
+const COMPACTION_PEERS: Leaf = Leaf {
+    scope: &COMPACTION,
+    field: "peers",
     env: "PEERS",
 };
 const NODE_ID: Leaf = Leaf {
@@ -567,24 +587,77 @@ pub fn build_querier_tail(
     tail_peers: Option<&str>,
     tls: Option<&TlsSection>,
 ) -> Result<Option<QuerierTail>, String> {
-    let tls = match tls {
-        Some(section) => tls_settings(QUERIER_TLS_KEY, section)?,
-        None => None,
+    let pool = ClientPool {
+        peers: QUERIER_TAIL_PEERS,
+        holder: "querier",
+        verifies: "the tail replicas",
     };
-    match (present(tail_peers), tls) {
-        (None, None) => Ok(None),
-        (None, Some(_)) => Err(QUERIER_TAIL_PEERS.missing()),
-        (Some(_), None) => Err(format!(
-            "{QUERIER_TLS_KEY} is required when querier.tail.tail_peers is set (the \
-             querier's client certificate; config file only, RFC 0030 §3.1)"
-        )),
-        (Some(_), Some(tls)) if tls.client_ca_file.is_none() => Err(format!(
-            "{QUERIER_TLS_KEY}.client_ca_file is required: it verifies the tail replicas"
-        )),
-        (Some(raw), Some(tls)) => Ok(Some(QuerierTail {
-            tail_peers: QUERIER_TAIL_PEERS.peers(Some(raw))?,
-            tls,
-        })),
+    Ok(pool
+        .resolve(tail_peers, tls)?
+        .map(|(tail_peers, tls)| QuerierTail { tail_peers, tls }))
+}
+
+/// Resolve `compaction.wal` (RFC 0065 §3.8): `None` when neither leaf is
+/// set, so the compactor writes no erasure entries.
+///
+/// # Errors
+///
+/// One leaf without the other, a malformed or repeated `peers` entry, an
+/// invalid `tls` block, or one without the CA that verifies the voters.
+/// Each names the field.
+pub fn build_compaction_wal(
+    peers: Option<&str>,
+    tls: Option<&TlsSection>,
+) -> Result<Option<CompactionWal>, String> {
+    let pool = ClientPool {
+        peers: COMPACTION_PEERS,
+        holder: "compactor",
+        verifies: "the voters",
+    };
+    Ok(pool
+        .resolve(peers, tls)?
+        .map(|(peers, tls)| CompactionWal { peers, tls }))
+}
+
+/// A client of the replicated WAL: the peers it calls, as a [`Leaf`] of
+/// its scope, and the scope's `tls` block, its certificate and the CA
+/// that verifies them.
+struct ClientPool {
+    peers: Leaf,
+    /// Whose certificate the `tls` block holds.
+    holder: &'static str,
+    /// Whom the CA verifies.
+    verifies: &'static str,
+}
+
+impl ClientPool {
+    /// `None` when neither leaf is set; otherwise both, or an error naming
+    /// the field.
+    fn resolve(
+        &self,
+        raw: Option<&str>,
+        tls: Option<&TlsSection>,
+    ) -> Result<Option<(Vec<Peer>, TlsSettings)>, String> {
+        let scope = self.peers.scope;
+        let tls_key = format!("{}.tls", scope.key);
+        let tls = match tls {
+            Some(section) => tls_settings(&tls_key, section)?,
+            None => None,
+        };
+        match (present(raw), tls) {
+            (None, None) => Ok(None),
+            (None, Some(_)) => Err(self.peers.missing()),
+            (Some(_), None) => Err(format!(
+                "{tls_key} is required when {}.{} is set (the {}'s client certificate; \
+                 config file only, RFC 0030 §3.1)",
+                scope.key, self.peers.field, self.holder
+            )),
+            (Some(_), Some(tls)) if tls.client_ca_file.is_none() => Err(format!(
+                "{tls_key}.client_ca_file is required: it verifies {}",
+                self.verifies
+            )),
+            (Some(raw), Some(tls)) => Ok(Some((self.peers.peers(Some(raw))?, tls))),
+        }
     }
 }
 
@@ -1143,27 +1216,77 @@ mod tests {
 
     const TAIL_POOL: &str = "tail-0=tail-0.wal:4320,tail-1=tail-1.wal:4320";
 
-    const CLIENT_MTLS: &str = "      cert_file: /tls/querier.crt\n      key_file: /tls/querier.key\n      \
-                               client_ca_file: /tls/ca.crt\n";
+    const VOTERS: &str = "receiver-0=receiver-0.wal:4320,receiver-1=receiver-1.wal:4320";
 
-    /// The file front-end: an enabled querier with `querier.tail` holding
-    /// `tail_peers` and `tls` as given (`None` omits each).
-    fn querier_tail(
-        tail_peers: Option<&str>,
+    /// The `tls:` block of a client named `name`, with the CA when `ca`.
+    fn mtls_block(name: &str, ca: bool) -> String {
+        let mut block =
+            format!("      cert_file: /tls/{name}.crt\n      key_file: /tls/{name}.key\n");
+        if ca {
+            block.push_str("      client_ca_file: /tls/ca.crt\n");
+        }
+        block
+    }
+
+    /// What [`mtls_block`] resolves to.
+    fn mtls(name: &str) -> TlsSettings {
+        TlsSettings {
+            cert_file: format!("/tls/{name}.crt").into(),
+            key_file: format!("/tls/{name}.key").into(),
+            client_ca_file: Some("/tls/ca.crt".into()),
+            min_version: ourios_serving::tls::TlsMinVersion::V1_2,
+            reload_interval: None,
+        }
+    }
+
+    /// The file front-end: `section` (the YAML that opens it) holding its
+    /// pool under `key` and `tls` as given (`None` omits each).
+    fn with_section(
+        section: &str,
+        (key, peers): (&str, Option<&str>),
         tls: Option<&str>,
-    ) -> Result<Option<QuerierTail>, String> {
-        let mut yaml = String::from(
-            "storage:\n  local:\n    bucket_root: /data\nquerier:\n  enabled: true\n  tail:\n",
-        );
-        if let Some(peers) = tail_peers {
-            writeln!(yaml, "    tail_peers: \"{peers}\"").expect("write to a String");
+    ) -> Result<crate::config::resolve::ServerConfig, String> {
+        let mut yaml = format!("storage:\n  local:\n    bucket_root: /data\n{section}");
+        if let Some(peers) = peers {
+            writeln!(yaml, "    {key}: \"{peers}\"").expect("write to a String");
         }
         if let Some(tls) = tls {
             yaml.push_str("    tls:\n");
             yaml.push_str(tls);
         }
         let file = parse(&yaml, &|_| None).expect("well-formed file");
-        server_config_from_file(&file).map(|config| config.querier.expect("enabled").tail)
+        server_config_from_file(&file)
+    }
+
+    /// An enabled querier with `querier.tail`.
+    fn querier_tail(
+        tail_peers: Option<&str>,
+        tls: Option<&str>,
+    ) -> Result<Option<QuerierTail>, String> {
+        let section = "querier:\n  enabled: true\n  tail:\n";
+        with_section(section, ("tail_peers", tail_peers), tls)
+            .map(|config| config.querier.expect("enabled").tail)
+    }
+
+    /// `compaction.wal` on a compactor that runs (the default).
+    fn compaction_wal(
+        peers: Option<&str>,
+        tls: Option<&str>,
+    ) -> Result<Option<CompactionWal>, String> {
+        with_section("compaction:\n  wal:\n", ("peers", peers), tls)
+            .map(|config| config.compaction_wal)
+    }
+
+    /// Each case's `(peers, tls)` is refused by `resolve`, the error naming
+    /// what the case expects.
+    fn assert_refused<T: std::fmt::Debug>(
+        cases: &[(Option<&str>, Option<&str>, &str)],
+        resolve: impl Fn(Option<&str>, Option<&str>) -> Result<T, String>,
+    ) {
+        for &(peers, tls, named) in cases {
+            let error = resolve(peers, tls).expect_err("refused");
+            assert!(error.contains(named), "{named}: {error}");
+        }
     }
 
     /// RFC 0065 §3.8: `querier.tail` resolves to its tail pool and the
@@ -1171,16 +1294,10 @@ mod tests {
     #[test]
     fn querier_tail_resolves_its_pool_and_client_certificate() {
         assert_eq!(
-            querier_tail(Some(TAIL_POOL), Some(CLIENT_MTLS)),
+            querier_tail(Some(TAIL_POOL), Some(&mtls_block("querier", true))),
             Ok(Some(QuerierTail {
                 tail_peers: vec![peer("tail-0"), peer("tail-1")],
-                tls: TlsSettings {
-                    cert_file: "/tls/querier.crt".into(),
-                    key_file: "/tls/querier.key".into(),
-                    client_ca_file: Some("/tls/ca.crt".into()),
-                    min_version: ourios_serving::tls::TlsMinVersion::V1_2,
-                    reload_interval: None,
-                },
+                tls: mtls("querier"),
             }))
         );
         assert_eq!(querier_tail(None, None), Ok(None), "no querier.tail");
@@ -1191,29 +1308,24 @@ mod tests {
     /// malformed pool are refused, naming the field.
     #[test]
     fn querier_tail_rejects_a_partial_section() {
-        let no_ca = "      cert_file: /tls/querier.crt\n      key_file: /tls/querier.key\n";
-        let cases = [
-            (
-                None,
-                Some(CLIENT_MTLS),
-                "querier.tail.tail_peers (OURIOS_QUERIER_TAIL_PEERS)",
-            ),
-            (Some(TAIL_POOL), None, "querier.tail.tls is required"),
-            (
-                Some(TAIL_POOL),
-                Some(no_ca),
-                "querier.tail.tls.client_ca_file",
-            ),
-            (
-                Some("tail-0"),
-                Some(CLIENT_MTLS),
-                "entries must be id=host:port",
-            ),
-        ];
-        for (peers, tls, named) in cases {
-            let error = querier_tail(peers, tls).expect_err("refused");
-            assert!(error.contains(named), "{named}: {error}");
-        }
+        let (full, no_ca) = (mtls_block("querier", true), mtls_block("querier", false));
+        assert_refused(
+            &[
+                (
+                    None,
+                    Some(&full),
+                    "querier.tail.tail_peers (OURIOS_QUERIER_TAIL_PEERS)",
+                ),
+                (Some(TAIL_POOL), None, "querier.tail.tls is required"),
+                (
+                    Some(TAIL_POOL),
+                    Some(&no_ca),
+                    "querier.tail.tls.client_ca_file",
+                ),
+                (Some("tail-0"), Some(&full), "entries must be id=host:port"),
+            ],
+            querier_tail,
+        );
     }
 
     /// The env front-end has no TLS (RFC 0030 §3.1), so a bare
@@ -1223,5 +1335,75 @@ mod tests {
         let error = build_querier_tail(Some(TAIL_POOL), None).expect_err("refused");
         assert!(error.contains("querier.tail.tls is required"), "{error}");
         assert_eq!(build_querier_tail(None, None), Ok(None));
+    }
+
+    /// RFC 0065 §3.8: `compaction.wal` resolves to the voters and the
+    /// compactor's client certificate; without it the compactor writes no
+    /// erasure entries.
+    #[test]
+    fn compaction_wal_resolves_its_voters_and_client_certificate() {
+        assert_eq!(
+            compaction_wal(Some(VOTERS), Some(&mtls_block("compactor", true))),
+            Ok(Some(CompactionWal {
+                peers: vec![peer("receiver-0"), peer("receiver-1")],
+                tls: mtls("compactor"),
+            }))
+        );
+        assert_eq!(compaction_wal(None, None), Ok(None), "no compaction.wal");
+    }
+
+    /// Each half of `compaction.wal` without the other, a client certificate
+    /// without the CA that verifies the voters, and a malformed or repeated
+    /// entry are refused, naming the field.
+    #[test]
+    fn compaction_wal_rejects_a_partial_section() {
+        let (full, no_ca) = (
+            mtls_block("compactor", true),
+            mtls_block("compactor", false),
+        );
+        assert_refused(
+            &[
+                (
+                    None,
+                    Some(&full),
+                    "compaction.wal.peers (OURIOS_COMPACTION_WAL_PEERS)",
+                ),
+                (Some(VOTERS), None, "compaction.wal.tls is required"),
+                (
+                    Some(VOTERS),
+                    Some(&no_ca),
+                    "compaction.wal.tls.client_ca_file",
+                ),
+                (
+                    Some("receiver-0"),
+                    Some(&full),
+                    "entries must be id=host:port",
+                ),
+                (
+                    Some("receiver-0=a:1,receiver-0=b:1"),
+                    Some(&full),
+                    "more than once",
+                ),
+            ],
+            compaction_wal,
+        );
+    }
+
+    /// The env front-end has no TLS (RFC 0030 §3.1), so a bare
+    /// `OURIOS_COMPACTION_WAL_PEERS` is refused, naming the missing block.
+    #[test]
+    fn compaction_wal_from_env_requires_the_config_file_tls() {
+        let error = build_compaction_wal(Some(VOTERS), None).expect_err("refused");
+        assert!(error.contains("compaction.wal.tls is required"), "{error}");
+        assert_eq!(build_compaction_wal(None, None), Ok(None));
+    }
+
+    /// A compactor that does not run resolves no `compaction.wal`, however
+    /// malformed, as with its interval.
+    #[test]
+    fn a_disabled_compactor_ignores_compaction_wal() {
+        let section = "compaction:\n  enabled: false\n  wal:\n";
+        let config = with_section(section, ("peers", Some("receiver-0")), None).expect("resolves");
+        assert_eq!(config.compaction_wal, None);
     }
 }

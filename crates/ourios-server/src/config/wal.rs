@@ -56,6 +56,9 @@ pub struct ReplicatedWal {
     pub tail_replicas: NonZeroUsize,
     /// Querier certificate identities allowed to call `Tail`.
     pub tail_clients: Vec<String>,
+    /// Compactor certificate identities allowed to call `Erase`; may be
+    /// empty, which admits no one (RFC 0065 §3.8).
+    pub erase_clients: Vec<String>,
     /// Peer mTLS; always carries a client CA.
     pub tls: TlsSettings,
     /// The Raft timings every group on the node runs on.
@@ -130,6 +133,8 @@ pub struct WalInputs<'a> {
     pub tail_replicas: Option<&'a str>,
     /// `OURIOS_RECEIVER_WAL_TAIL_CLIENTS` / `receiver.wal.replicated.tail_clients`.
     pub tail_clients: Option<&'a str>,
+    /// `OURIOS_RECEIVER_WAL_ERASE_CLIENTS` / `receiver.wal.replicated.erase_clients`.
+    pub erase_clients: Option<&'a str>,
     /// `OURIOS_RECEIVER_WAL_HEARTBEAT_INTERVAL_MS` /
     /// `receiver.wal.replicated.heartbeat_interval_ms`.
     pub heartbeat_interval_ms: Option<&'a str>,
@@ -156,6 +161,7 @@ pub struct WalEnv {
     replication_factor: Option<String>,
     tail_replicas: Option<String>,
     tail_clients: Option<String>,
+    erase_clients: Option<String>,
     heartbeat_interval_ms: Option<String>,
     election_timeout_min_ms: Option<String>,
     election_timeout_max_ms: Option<String>,
@@ -175,6 +181,7 @@ impl WalEnv {
             replication_factor: var("REPLICATION_FACTOR"),
             tail_replicas: var("TAIL_REPLICAS"),
             tail_clients: var("TAIL_CLIENTS"),
+            erase_clients: var("ERASE_CLIENTS"),
             heartbeat_interval_ms: var("HEARTBEAT_INTERVAL_MS"),
             election_timeout_min_ms: var("ELECTION_TIMEOUT_MIN_MS"),
             election_timeout_max_ms: var("ELECTION_TIMEOUT_MAX_MS"),
@@ -194,6 +201,7 @@ impl WalEnv {
             replication_factor: self.replication_factor.as_deref(),
             tail_replicas: self.tail_replicas.as_deref(),
             tail_clients: self.tail_clients.as_deref(),
+            erase_clients: self.erase_clients.as_deref(),
             heartbeat_interval_ms: self.heartbeat_interval_ms.as_deref(),
             election_timeout_min_ms: self.election_timeout_min_ms.as_deref(),
             election_timeout_max_ms: self.election_timeout_max_ms.as_deref(),
@@ -280,6 +288,11 @@ const TAIL_CLIENTS: Leaf = Leaf {
     scope: &RECEIVER,
     field: "tail_clients",
     env: "TAIL_CLIENTS",
+};
+const ERASE_CLIENTS: Leaf = Leaf {
+    scope: &RECEIVER,
+    field: "erase_clients",
+    env: "ERASE_CLIENTS",
 };
 const HEARTBEAT_INTERVAL: Leaf = Leaf {
     scope: &RECEIVER,
@@ -387,6 +400,14 @@ fn build_replicated(inputs: WalInputs<'_>) -> Result<ReplicatedWal, String> {
         .into_iter()
         .map(str::to_owned)
         .collect();
+    let erase_clients = match present(inputs.erase_clients) {
+        Some(raw) => ERASE_CLIENTS
+            .list(raw)?
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        None => Vec::new(),
+    };
     let raft_timings = parse_raft_timings(inputs)?;
     let tls = peer_tls(inputs.tls)?;
     Ok(ReplicatedWal {
@@ -399,6 +420,7 @@ fn build_replicated(inputs: WalInputs<'_>) -> Result<ReplicatedWal, String> {
         replication_factor,
         tail_replicas,
         tail_clients,
+        erase_clients,
         tls,
         raft_timings,
     })
@@ -684,6 +706,7 @@ mod tests {
                 replication_factor: leaf("replication_factor"),
                 tail_replicas: leaf("tail_replicas"),
                 tail_clients: leaf("tail_clients"),
+                erase_clients: leaf("erase_clients"),
                 heartbeat_interval_ms: leaf("heartbeat_interval_ms"),
                 election_timeout_min_ms: leaf("election_timeout_min_ms"),
                 election_timeout_max_ms: leaf("election_timeout_max_ms"),
@@ -727,6 +750,7 @@ mod tests {
                 replication_factor: ReplicationFactor::Three,
                 tail_replicas: NonZeroUsize::new(2).expect("nonzero"),
                 tail_clients: vec!["querier-a".to_owned(), "querier-b".to_owned()],
+                erase_clients: Vec::new(),
                 tls: TlsSettings {
                     cert_file: "/tls/peer.crt".into(),
                     key_file: "/tls/peer.key".into(),
@@ -773,7 +797,7 @@ mod tests {
     }
 
     /// Each invalid input, with the field its error must name.
-    const INVALID: [(&str, &[Edit], &str); 29] = [
+    const INVALID: [(&str, &[Edit], &str); 30] = [
         // The criterion's inputs.
         ("no peers", &[("peers", None)], "peers"),
         (
@@ -897,6 +921,11 @@ mod tests {
             &[("tail_clients", Some("a,,b"))],
             "tail_clients",
         ),
+        (
+            "an empty erase_clients entry",
+            &[("erase_clients", Some("a,,b"))],
+            "erase_clients",
+        ),
         ("groups 0", &[("groups", Some("0"))], "groups"),
         ("groups not a number", &[("groups", Some("many"))], "groups"),
         (
@@ -910,6 +939,28 @@ mod tests {
             "listen_addr",
         ),
     ];
+
+    /// RFC 0065 §3.8: `erase_clients` may be unset or empty, admitting no
+    /// one to `Erase`, and is otherwise a comma-separated list. Only the
+    /// file front-end resolves a replicated WAL (its TLS is file-only); the
+    /// env front-end's parse of the leaf is in [`INVALID`].
+    #[test]
+    fn erase_clients_are_optional() {
+        for (edits, expected) in [
+            (&[][..], &[][..]),
+            (&[("erase_clients", Some(""))][..], &[][..]),
+            (
+                &[("erase_clients", Some("compactor-a, compactor-b"))][..],
+                &["compactor-a", "compactor-b"][..],
+            ),
+        ] {
+            let parsed = from_file(Some("replicated"), edits, Some(MTLS));
+            let Ok(WalBackend::Replicated(wal)) = parsed else {
+                panic!("{edits:?} resolves: {parsed:?}");
+            };
+            assert_eq!(wal.erase_clients, expected, "{edits:?}");
+        }
+    }
 
     /// RFC 0065 §3.8's ceiling on `groups` is inclusive (#1351).
     #[test]

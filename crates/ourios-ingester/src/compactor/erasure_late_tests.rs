@@ -53,6 +53,7 @@ fn sweep_at(
     let mut hooks = SweepHooks {
         observe: None,
         erasure_match: Some(matcher),
+        erasure_fence: None,
         gauges: None,
     };
     run_sweep_committing(
@@ -194,6 +195,7 @@ fn rfc0009_22_confirming_pass_catches_a_consolidation_since_the_erasure() {
     let mut hooks = SweepHooks {
         observe: None,
         erasure_match: Some(&erase_template_1),
+        erasure_fence: None,
         gauges: None,
     };
 
@@ -958,4 +960,107 @@ fn one_pending_erasure_reads_as_the_listing_reports_it() {
         .expect("read")
         .expect("still requested");
     assert_eq!(advanced.phase, ErasurePhase::Tuples);
+}
+
+fn sweep_fenced(store: &Store, fence: &ErasureFence<'_>) -> SweepReport {
+    let mut hooks = SweepHooks {
+        observe: None,
+        erasure_match: Some(&erase_template_1),
+        erasure_fence: Some(fence),
+        gauges: None,
+    };
+    run_sweep_committing(
+        store,
+        SweepClock::sealed_at(NOW_SEALED),
+        &CompactionPolicy::default(),
+        &PromotedAttributes::default(),
+        &mut hooks,
+        &mut |_: &PartitionCommitted<'_>| {},
+    )
+    .expect("sweep")
+}
+
+/// A tenant `a` partition with the conversation's row (template 1) and
+/// another, and the conversation's erasure requested.
+fn requested_erasure(store: &Store) -> PartitionKey {
+    flush(store, &[rec("a", 1, TS0), rec("a", 2, TS0 + 1_000)]);
+    request_erasure(store, "a", "c-1").expect("request");
+    partition_of(TS0)
+}
+
+/// RFC 0065 §6.7: the fence runs before a request's rewrite, while the
+/// rows are still in the store, and again once the rewrite confirms,
+/// before the marker advances.
+#[test]
+fn the_fence_runs_before_the_rewrite_and_after_it_confirms() {
+    let bucket = tempfile::tempdir().expect("temp");
+    let store = store_at(bucket.path());
+    let partition = requested_erasure(&store);
+    let seen = Mutex::new(Vec::new());
+    let fence = |request: &ErasureRequest| {
+        assert_eq!(request.conversation_id, "c-1");
+        let present = templates(&store, &partition).contains(&1);
+        seen.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(present);
+        Ok(())
+    };
+
+    let report = sweep_fenced(&store, &fence);
+
+    assert_eq!(
+        *seen.lock().unwrap_or_else(PoisonError::into_inner),
+        [true, false],
+        "once with the row, once without it"
+    );
+    assert_eq!(phases(&report), [ErasurePhase::Tuples], "{report:?}");
+}
+
+/// A fence that fails before the rewrite leaves the rows and the request
+/// pending in its rows phase, with the failure reported.
+#[test]
+fn a_fence_that_fails_before_leaves_the_rows() {
+    let bucket = tempfile::tempdir().expect("temp");
+    let store = store_at(bucket.path());
+    let partition = requested_erasure(&store);
+
+    let report = sweep_fenced(&store, &|_: &ErasureRequest| Err("no leader".to_owned()));
+
+    assert_eq!(templates(&store, &partition), [1, 2], "nothing rewritten");
+    assert_eq!(phases(&report), [ErasurePhase::Rows]);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("before its rewrite")),
+        "{:?}",
+        report.errors
+    );
+}
+
+/// A fence that fails after the rewrite leaves the request in its rows
+/// phase: the next sweep proposes both entries again.
+#[test]
+fn a_fence_that_fails_after_the_rewrite_leaves_the_request_pending() {
+    let bucket = tempfile::tempdir().expect("temp");
+    let store = store_at(bucket.path());
+    let partition = requested_erasure(&store);
+    let calls = AtomicU64::new(0);
+    let fence = |_: &ErasureRequest| match calls.fetch_add(1, Ordering::SeqCst) {
+        0 => Ok(()),
+        _ => Err("no leader".to_owned()),
+    };
+
+    let report = sweep_fenced(&store, &fence);
+
+    assert_eq!(templates(&store, &partition), [2], "the rewrite ran");
+    assert_eq!(
+        phases(&report),
+        [ErasurePhase::Rows],
+        "but the request stays pending"
+    );
+    let pending = pending_erasure(&store, "a", "c-1")
+        .expect("read")
+        .expect("marker");
+    assert_eq!(pending.phase, ErasurePhase::Rows);
 }

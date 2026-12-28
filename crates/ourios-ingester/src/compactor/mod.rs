@@ -284,6 +284,11 @@ pub struct SweepHooks<'a> {
     pub observe: Option<&'a mut SweepObserver<'a>>,
     /// `(row, conversation_id)` → whether the row belongs to the conversation.
     pub erasure_match: Option<&'a ErasureMatch<'a>>,
+    /// Run before a request's rewrite and again after it confirms, before
+    /// its marker advances: on a replicated WAL, the erasure entries that
+    /// keep its tail replicas from serving the rows (RFC 0065 §6.7). A
+    /// failure leaves the request in its rows phase for the next sweep.
+    pub erasure_fence: Option<&'a ErasureFence<'a>>,
     /// Kept current while the sweep runs, for the metrics to read.
     pub gauges: Option<&'a SweepGauges>,
 }
@@ -423,6 +428,9 @@ fn record_plan(span: &tracing::Span, counts: PlanCounts, plans: &[TenantPlan<'_>
 pub type SweepObserver<'a> = dyn FnMut(&str, &[MinedRecord]) + 'a;
 /// A [`SweepHooks::erasure_match`] predicate.
 pub type ErasureMatch<'a> = dyn Fn(&MinedRecord, &str) -> bool + 'a;
+/// A [`SweepHooks::erasure_fence`]: hide a request's rows from what serves
+/// them outside the store, or why it could not.
+pub type ErasureFence<'a> = dyn Fn(&ErasureRequest) -> Result<(), String> + 'a;
 
 /// [`run_sweep`] under an explicit RFC 0022 promoted attribute set
 /// (§3.4: rewrites re-project with the *current* set), with
@@ -584,7 +592,8 @@ fn sweep_committing(
         stats: hooks.gauges.map(SweepGauges::compaction),
     };
     sweep.consolidate_all(&tenants, policy, hooks);
-    match erase_pending(&mut sweep, hooks.erasure_match, policy.erasure_settle_nanos) {
+    let erasing = (hooks.erasure_match, hooks.erasure_fence);
+    match erase_pending(&mut sweep, erasing, policy.erasure_settle_nanos) {
         Ok(()) => Ok(sweep.report),
         Err(error) => Err(FailedSweep {
             error,

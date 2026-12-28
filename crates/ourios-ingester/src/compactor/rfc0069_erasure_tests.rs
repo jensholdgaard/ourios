@@ -221,6 +221,7 @@ fn sweep_logged(store: &Store, promoted: &PromotedAttributes) -> (SweepReport, V
         let mut hooks = SweepHooks {
             observe: None,
             erasure_match: Some(&erase_template_1),
+            erasure_fence: None,
             gauges: None,
         };
         report = Some(

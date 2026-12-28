@@ -13,7 +13,7 @@
 //! and a full flush are the caller's to drive, and flushes run one at a
 //! time.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
@@ -48,6 +48,8 @@ pub struct Publication {
     /// file written from now on holds (RFC 0065 §6.7): the record sink's
     /// write filter reads it at every write.
     erased: Arc<Mutex<Erasures>>,
+    /// The erasures changed since the buffers were last purged of them.
+    unpurged: AtomicBool,
 }
 
 impl Publication {
@@ -83,6 +85,7 @@ impl Publication {
             writing: Mutex::new(()),
             discards: AtomicU64::new(0),
             erased,
+            unpurged: AtomicBool::new(false),
         }
     }
 
@@ -137,18 +140,24 @@ impl Publication {
     }
 
     /// Keep the rows `current`, the erasure entries the replica applied,
-    /// match out of every file published from now on (RFC 0065 §6.7).
-    pub(in crate::replicated::raft) fn erase(&self, current: &Erasures) {
-        let erased = {
-            let mut erased = lock_recover(&self.erased);
-            if *erased == *current {
-                return;
-            }
+    /// match out of every file written from now on (RFC 0065 §6.7), the
+    /// record sink's write filter included. Takes no lock a write holds
+    /// across I/O, so it may run while `Kept` is held.
+    pub(in crate::replicated::raft) fn set_erasures(&self, current: &Erasures) {
+        let mut erased = lock_recover(&self.erased);
+        if *erased != *current {
             current.clone_into(&mut erased);
-            current.clone()
-        };
-        // The write filter already keeps them out of every file; dropping
-        // them now releases what they hold in the buffers.
+            self.unpurged.store(true, Ordering::Release);
+        }
+    }
+
+    /// Release the buffered records the erasures match since they last
+    /// changed: the write filter already keeps them out of every file.
+    pub(in crate::replicated::raft) fn purge_erased(&self) {
+        if !self.unpurged.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let erased = lock_recover(&self.erased).clone();
         if !erased.is_empty() {
             self.coordinator.record().drop_matching(|record| {
                 record

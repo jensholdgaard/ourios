@@ -327,7 +327,8 @@ fn an_applied_erasure_keeps_its_rows_out_of_later_files() {
             value: "c-1".to_owned(),
         },
     );
-    stores.publication.erase(kept.erasures());
+    stores.publication.set_erasures(kept.erasures());
+    stores.publication.purge_erased();
     stores.publication.publish_kept(&kept);
     assert!(stores.publication.flush_all());
 

@@ -238,8 +238,7 @@ pub struct Flushing {
     /// Where each file its publication stores is announced (§6.7), when
     /// this replica proposes published entries.
     announced: Option<mpsc::Sender<Stored>>,
-    /// The replica's applied erasure entries as of the last plan, which
-    /// `publish` hands the publication once `Kept` is released.
+    /// The replica's applied erasure entries as of the last plan.
     erasures: Erasures,
 }
 
@@ -333,6 +332,11 @@ impl Flushing {
         if self.erasures != *kept.erasures() {
             kept.erasures().clone_into(&mut self.erasures);
         }
+        // The live publication's write filter takes them now, so an age
+        // sweep that drains before this step publishes writes none of them.
+        if let Some(publication) = &self.publication {
+            publication.set_erasures(&self.erasures);
+        }
         if let Some(assigned) = assigned {
             self.named = assigned == self.replica;
         }
@@ -425,7 +429,7 @@ impl Flushing {
     /// drop from `kept` ([`Kept::replayed`]) before planning again.
     pub fn publish(&mut self, need: Need, out: &Mined) -> Option<u64> {
         if let Some(publication) = &self.publication {
-            publication.erase(&self.erasures);
+            publication.purge_erased();
         }
         match need {
             Need::Replay { gap } => return self.replay(gap),
@@ -438,7 +442,7 @@ impl Flushing {
             }
             Need::Backlog(backlog) => {
                 let publication = self.publication()?;
-                publication.erase(&self.erasures);
+                publication.set_erasures(&self.erasures);
                 publication.resume();
                 self.active = true;
                 publication.publish(&backlog.audit, &backlog.rows);

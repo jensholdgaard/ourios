@@ -502,7 +502,7 @@ impl ParquetRecordSink {
         trigger: &'static str,
     ) -> Result<(), FlushError> {
         let flush_start = Instant::now();
-        self.drop_excluded();
+        self.drop_excluded_in(key);
         let bytes = match self.buffers.get(key) {
             Some(buf) if !buf.records.is_empty() => {
                 match encode_records_to_parquet_with_promoted(
@@ -561,11 +561,27 @@ impl ParquetRecordSink {
     /// Remove `key`'s (empty) buffer entry and release its byte
     /// accounting — the flush-success bookkeeping minus the flush
     /// counters (nothing was published).
-    /// Drop the buffered records the write filter matches now.
-    fn drop_excluded(&mut self) {
-        if let Some(excluded) = self.excluded.clone() {
-            self.drop_matching(&*excluded);
-        }
+    /// Drop the records of `key`'s buffer the write filter matches now,
+    /// just before that buffer is written.
+    fn drop_excluded_in(&mut self, key: &PartitionKey) {
+        let Some(excluded) = self.excluded.clone() else {
+            return;
+        };
+        let Some(buf) = self.buffers.get_mut(key) else {
+            return;
+        };
+        let mut released = 0usize;
+        buf.records.retain(|record| {
+            let erase = excluded(record);
+            if erase {
+                released = released.saturating_add(estimate_bytes(record));
+            }
+            !erase
+        });
+        buf.est_bytes = buf.est_bytes.saturating_sub(released);
+        self.total_bytes = self.total_bytes.saturating_sub(released);
+        self.metrics
+            .add_buffered(-i64::try_from(released).unwrap_or(i64::MAX));
     }
 
     /// [`SharedParquetSink::drop_matching`] under the sink's lock.

@@ -37,6 +37,7 @@ use super::super::types::{NodeId, RaftTypes, Vote};
 #[cfg(test)]
 use super::connect::PlainConnector;
 use super::connect::TlsConnector;
+use super::erase;
 use super::forward;
 use super::identify::{self, IdentifyError, Identity};
 use super::links::{Link, Links};
@@ -199,6 +200,26 @@ impl Peers {
             commit: commit_timeout,
         };
         propose::traced_call(channel, (&addr, self.tracing.clone()), request, deadlines).await
+    }
+
+    /// Send `request`, an erasure entry, to the node named `node_id`
+    /// (RFC 0065 §6.8), bounded as a forwarded call is.
+    pub async fn erase(
+        &self,
+        node_id: &str,
+        request: erase::EraseRequest,
+        commit_timeout: Duration,
+    ) -> erase::Outcome {
+        let (addr, channel) = self.resolve(node_id);
+        let channel = match channel {
+            Ok(channel) => channel,
+            Err(e) => return erase::Outcome::Unreached(e.to_string()),
+        };
+        let deadlines = forward::Deadlines {
+            connect: CONNECT_TIMEOUT,
+            commit: commit_timeout,
+        };
+        erase::traced_call(channel, (&addr, self.tracing.clone()), request, deadlines).await
     }
 
     /// Ask the node named `node_id` for `group`'s quorum-confirmed read

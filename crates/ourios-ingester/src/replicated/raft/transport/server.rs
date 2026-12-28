@@ -27,6 +27,7 @@ use tracing::Instrument as _;
 
 use super::super::snapshot_record::GroupState;
 use super::super::types::RaftTypes;
+use super::erase::{self, EraseTarget};
 use super::forward::{self, ForwardTarget};
 use super::identify::{self, Identity};
 use super::propose::{self, ProposeTarget};
@@ -41,7 +42,7 @@ use super::wire::{
     SnapshotRequest, StreamAppendResponse, WireSnapshotResponse, WireVoteRequest, WireVoteResponse,
 };
 use super::{
-    APPEND, FORWARD, IDENTIFY, INSTALL_SNAPSHOT, PRE_VOTE, PROPOSE, READ_INDEX, SERVICE,
+    APPEND, ERASE, FORWARD, IDENTIFY, INSTALL_SNAPSHOT, PRE_VOTE, PROPOSE, READ_INDEX, SERVICE,
     STREAM_APPEND, TAIL, TAIL_SCAN, VERSION, VOTE,
 };
 
@@ -61,6 +62,9 @@ where
     /// The node's groups for `Propose`; until it is set, every proposal is
     /// refused as not hosted.
     proposals: Arc<RwLock<Option<Arc<dyn ProposeTarget>>>>,
+    /// The node's groups for `Erase`; until it is set, every erasure is
+    /// refused as not hosted.
+    erasures: Arc<RwLock<Option<Arc<dyn EraseTarget>>>>,
     /// The node's groups for `ReadIndex`; until it is set, every read is
     /// refused as not hosted.
     reads: Arc<RwLock<Option<Arc<dyn ReadIndexTarget>>>>,
@@ -86,6 +90,7 @@ where
             groups: Arc::clone(&self.groups),
             forwards: Arc::clone(&self.forwards),
             proposals: Arc::clone(&self.proposals),
+            erasures: Arc::clone(&self.erasures),
             reads: Arc::clone(&self.reads),
             tails: Arc::clone(&self.tails),
             identity: Arc::clone(&self.identity),
@@ -104,6 +109,7 @@ where
             groups: Arc::default(),
             forwards: Arc::default(),
             proposals: Arc::default(),
+            erasures: Arc::default(),
             reads: Arc::default(),
             tails: Arc::default(),
             identity: Arc::default(),
@@ -150,6 +156,14 @@ where
             .unwrap_or_else(PoisonError::into_inner) = Some(target);
     }
 
+    /// Answer erasures with `target`, replacing any earlier one.
+    pub fn serve_erasures(&self, target: Arc<dyn EraseTarget>) {
+        *self
+            .erasures
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(target);
+    }
+
     /// Answer read-point requests with `target`, replacing any earlier one.
     pub fn serve_read_indexes(&self, target: Arc<dyn ReadIndexTarget>) {
         *self.reads.write().unwrap_or_else(PoisonError::into_inner) = Some(target);
@@ -170,6 +184,11 @@ where
 
     fn forward_target(&self) -> Option<Arc<dyn ForwardTarget>> {
         let target = self.forwards.read().unwrap_or_else(PoisonError::into_inner);
+        target.clone()
+    }
+
+    fn erase_target(&self) -> Option<Arc<dyn EraseTarget>> {
+        let target = self.erasures.read().unwrap_or_else(PoisonError::into_inner);
         target.clone()
     }
 
@@ -218,6 +237,7 @@ where
             groups: Arc::default(),
             forwards: Arc::default(),
             proposals: Arc::default(),
+            erasures: Arc::default(),
             reads: Arc::default(),
             tails: Arc::default(),
             identity: Arc::default(),
@@ -707,6 +727,10 @@ where
             PROPOSE => unary(PROPOSE, tracing, request, move |r| {
                 let target = server.propose_target();
                 propose::serve(target, r)
+            }),
+            ERASE => unary(ERASE, tracing, request, move |r| {
+                let target = server.erase_target();
+                erase::serve(target, r)
             }),
             TAIL => unary(TAIL, tracing, request, move |r| {
                 tail::serve(tail_target.clone(), r)

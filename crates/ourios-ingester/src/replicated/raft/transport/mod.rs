@@ -29,6 +29,7 @@
 
 mod client;
 mod connect;
+pub mod erase;
 mod forward;
 mod identify;
 mod links;
@@ -60,6 +61,7 @@ const INSTALL_SNAPSHOT: &str = "/ourios.wal.v1.Replication/InstallSnapshot";
 const FORWARD: &str = "/ourios.wal.v1.Replication/Forward";
 const IDENTIFY: &str = "/ourios.wal.v1.Replication/Identify";
 const PROPOSE: &str = "/ourios.wal.v1.Replication/Propose";
+const ERASE: &str = "/ourios.wal.v1.Replication/Erase";
 const READ_INDEX: &str = "/ourios.wal.v1.Replication/ReadIndex";
 const TAIL: &str = "/ourios.wal.v1.Replication/Tail";
 const TAIL_SCAN: &str = "/ourios.wal.v1.Replication/TailScan";

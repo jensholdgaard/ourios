@@ -579,9 +579,13 @@ impl ParquetRecordSink {
             !erase
         });
         buf.est_bytes = buf.est_bytes.saturating_sub(released);
+        let emptied = buf.records.is_empty();
         self.total_bytes = self.total_bytes.saturating_sub(released);
         self.metrics
             .add_buffered(-i64::try_from(released).unwrap_or(i64::MAX));
+        if emptied {
+            self.drop_emptied_buffer(key);
+        }
     }
 
     /// [`SharedParquetSink::drop_matching`] under the sink's lock.
@@ -1795,6 +1799,26 @@ mod tests {
             files.is_empty(),
             "nothing of the erased tenant is written: {files:?}"
         );
+    }
+
+    /// A partition the write filter empties at its flush leaves no empty
+    /// buffer behind, whose stale age a later record would inherit.
+    #[test]
+    fn a_partition_the_write_filter_empties_is_removed() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mut sink =
+            ParquetRecordSink::new(Store::local(dir.path()).expect("store"), never_flush())
+                .with_write_filter(Arc::new(|record: &MinedRecord| {
+                    record.tenant_id.as_str() == "erase"
+                }));
+        let erased = rec("erase");
+        let key = PartitionKey::derive(&erased).expect("key");
+        sink.emit(erased);
+
+        sink.flush_partition(&key, "test").expect("flush");
+
+        assert_eq!(sink.buffered_partitions(), 0);
+        assert_eq!(sink.buffered_bytes(), 0);
     }
 
     #[test]

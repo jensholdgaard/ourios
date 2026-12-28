@@ -34,7 +34,7 @@ pub struct Proposals {
 
 /// One group this node hosts.
 #[derive(Clone)]
-struct Hosted {
+pub(super) struct Hosted {
     raft: GroupRaft,
     log: GroupLogReader,
     sm: GroupSm,
@@ -83,6 +83,12 @@ impl Proposals {
 }
 
 impl Proposals {
+    /// `group`, if this node hosts it, for the other leader-side calls
+    /// that share its lock and its kind gate.
+    pub(super) fn hosted(&self, group: u32) -> Option<Hosted> {
+        self.groups.get(&group).cloned()
+    }
+
     /// The reports `group`'s leader accepted, which its steward tops the
     /// group's id blocks up from.
     #[must_use]
@@ -165,16 +171,54 @@ impl Hosted {
             }
             Some(ProposedEntry::Published(published)) => Control::Published(published.clone()),
         };
-        let entry = GroupEntry::Control(control);
-        match self.raft.client_write(entry).await {
-            Ok(written) => Ok(Some(written.log_id)),
-            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(forward))) => {
-                Err(Refusal::NotLeader {
-                    leader: forward.leader_node,
-                })
-            }
-            Err(e) => Err(Refusal::Failed(e.to_string())),
+        match self.write(control).await {
+            Ok(log_id) => Ok(Some(log_id)),
+            Err(Unwritten::NotLeader(leader)) => Err(Refusal::NotLeader { leader }),
+            Err(Unwritten::Failed(why)) => Err(Refusal::Failed(why)),
         }
+    }
+
+    /// Append `control` with `client_write`; its committed log id.
+    pub(super) async fn write(&self, control: Control) -> Result<LogId, Unwritten> {
+        match self.raft.client_write(GroupEntry::Control(control)).await {
+            Ok(written) => Ok(written.log_id),
+            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(forward))) => {
+                Err(Unwritten::NotLeader(forward.leader_node))
+            }
+            Err(e) => Err(Unwritten::Failed(e.to_string())),
+        }
+    }
+
+    /// One proposal or erasure at a time on the group.
+    pub(super) async fn one(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.one.lock().await
+    }
+
+    /// The highest kind the group's log has held.
+    pub(super) fn highest_kind(&self) -> u8 {
+        Group {
+            raft: &self.raft,
+            log: &self.log,
+            sm: &self.sm,
+        }
+        .controls()
+        .highest_kind
+    }
+
+    /// Held from the kind gate until a new kind's entry commits.
+    pub(super) async fn hold_kinds(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.kinds.hold().await
+    }
+
+    /// The kind gate's round for `kind` (§6.5).
+    pub(super) async fn gate(&self, kind: u8) -> Gate {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        let tail = Tail {
+            placed: &[],
+            peers: &self.peers,
+            patience: flusher::PATIENCE,
+        };
+        flusher::gate(&self.raft, &metrics, tail, kind).await
     }
 
     /// The kind of `report`'s entry when the log has never held it, which
@@ -192,13 +236,7 @@ impl Hosted {
     /// Check 6: the kind gate admits `kind`, else `kind_unsupported`, or
     /// `not_leader` once the term changed during its round.
     async fn admit(&self, kind: u8) -> Result<(), Refusal> {
-        let metrics = self.raft.metrics().borrow_watched().clone();
-        let tail = Tail {
-            placed: &[],
-            peers: &self.peers,
-            patience: flusher::PATIENCE,
-        };
-        match flusher::gate(&self.raft, &metrics, tail, kind).await {
+        match self.gate(kind).await {
             Gate::Reads => Ok(()),
             Gate::Held(_) => Err(Refusal::KindUnsupported),
             Gate::Deposed => self.leads().and(Err(Refusal::NotLeader { leader: None })),
@@ -222,18 +260,32 @@ impl Hosted {
 
     /// Check 2: this node leads the group, else the leader it knows of.
     fn leads(&self) -> Result<(), Refusal> {
+        self.leader()
+            .map_err(|leader| Refusal::NotLeader { leader })
+    }
+
+    /// `Ok` while this node leads the group, else the leader it knows of.
+    pub(super) fn leader(&self) -> Result<(), Option<String>> {
         let metrics = self.raft.metrics().borrow_watched().clone();
         match metrics.current_leader {
             Some(leader) if leader == metrics.id => Ok(()),
-            leader => Err(Refusal::NotLeader {
-                leader: leader.and_then(|leader| {
-                    let membership = metrics.membership_config.membership();
-                    membership.get_node(&leader).cloned()
-                }),
-            }),
+            leader => Err(leader.and_then(|leader| {
+                let membership = metrics.membership_config.membership();
+                membership.get_node(&leader).cloned()
+            })),
         }
     }
 }
+
+/// Why `client_write` appended nothing that is known.
+pub(super) enum Unwritten {
+    /// This node no longer leads, naming the leader it knows of.
+    NotLeader(Option<String>),
+    /// The entry may have been appended.
+    Failed(String),
+}
+
+impl Hosted {}
 
 /// Check 4: `report`'s proposer is the flusher `group`'s log names.
 fn named(group: Group<'_>, report: &Report) -> Result<(), Refusal> {

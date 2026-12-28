@@ -34,7 +34,7 @@ async fn proposing() -> (Cluster, usize, LogId) {
 }
 
 /// As [`proposing`], with each node's `Propose` target.
-async fn proposing_with_targets() -> (Cluster, usize, LogId, Vec<Arc<Proposals>>) {
+pub(super) async fn proposing_with_targets() -> (Cluster, usize, LogId, Vec<Arc<Proposals>>) {
     let shape = Shape::from((3, 2));
     let (cluster, _mined) = Cluster::start_mining(shape, &[GROUP], |_| Meters::global()).await;
     let mut targets = Vec::new();

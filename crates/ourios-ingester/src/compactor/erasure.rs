@@ -133,6 +133,43 @@ pub fn pending_erasures_for(
     pending_erasures_under(store, &prefix)
 }
 
+/// The pending erasure request for `conversation_id` in `tenant`, if its
+/// marker is in the store: one read, as a replicated WAL's leader checks
+/// an `Erase` against (RFC 0065 §6.8 check 5).
+///
+/// # Errors
+///
+/// [`IngestError::Io`] when the marker cannot be read.
+pub fn pending_erasure(
+    store: &Store,
+    tenant: &str,
+    conversation_id: &str,
+) -> Result<Option<ErasureRequest>, IngestError> {
+    let key = erasure_marker_key(tenant, conversation_id);
+    let got = store
+        .get_with_modified_blocking_opt(&key)
+        .map_err(|e| store_error("read erasure marker", &key, &e))?;
+    Ok(got.map(|(body, requested_at_unix_nanos)| ErasureRequest {
+        tenant: tenant.to_owned(),
+        conversation_id: conversation_id.to_owned(),
+        marker: key,
+        phase: phase_of(&body),
+        requested_at_unix_nanos,
+    }))
+}
+
+/// The phase a marker body records: `{"phase": "rows" | "tuples"}`, parsed
+/// leniently (whitespace, key order), since operator tooling writes them;
+/// anything else is the rows phase, so a damaged marker is never skipped.
+fn phase_of(body: &[u8]) -> ErasurePhase {
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(marker) if marker["phase"].as_str().map(str::trim) == Some("tuples") => {
+            ErasurePhase::Tuples
+        }
+        _ => ErasurePhase::Rows,
+    }
+}
+
 pub(super) fn pending_erasures_under(
     store: &Store,
     prefix: &str,
@@ -168,19 +205,11 @@ pub(super) fn pending_erasures_under(
         let Some((body, requested_at_unix_nanos)) = got else {
             continue;
         };
-        // The marker body is `{"phase": "rows" | "tuples"}`, parsed
-        // leniently (whitespace, key order) — operator tooling writes these.
-        let phase = match serde_json::from_slice::<serde_json::Value>(&body) {
-            Ok(marker) if marker["phase"].as_str().map(str::trim) == Some("tuples") => {
-                ErasurePhase::Tuples
-            }
-            _ => ErasurePhase::Rows,
-        };
         requests.push(ErasureRequest {
             tenant,
             conversation_id: conversation,
             marker: key,
-            phase,
+            phase: phase_of(&body),
             requested_at_unix_nanos,
         });
     }

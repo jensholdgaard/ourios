@@ -107,8 +107,12 @@ impl EraseFence {
                     "not the leader".clone_into(&mut last);
                     passed.push(target);
                 }
-                Outcome::NotHosted | Outcome::Unreached(_) | Outcome::Uncertain(_) => {
-                    last = format!("{target} did not confirm it");
+                Outcome::NotHosted => {
+                    last = format!("{target} does not host the group");
+                    passed.push(target);
+                }
+                Outcome::Unreached(why) | Outcome::Uncertain(why) => {
+                    last = format!("{target}: {why}");
                     passed.push(target);
                 }
                 refused => return Err(format!("group {group}'s leader refused it: {refused:?}")),

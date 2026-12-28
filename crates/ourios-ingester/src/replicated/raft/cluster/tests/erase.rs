@@ -270,9 +270,16 @@ async fn the_compactors_fence_commits_an_erasure_through_the_leader() {
     };
     assert_eq!(fenced, Ok(()));
     let log = cluster.node(leader).host.log(GROUP).expect("hosted");
-    assert!(
-        log_holds_an_erasure(log),
-        "the entry is in the leader's log"
+    let expected = Erasure {
+        request: request.requested_at_unix_nanos,
+        tenant: "acme".to_owned(),
+        column: "attr.gen_ai.conversation.id".to_owned(),
+        value: "c-1".to_owned(),
+    };
+    assert_eq!(
+        erasures_in(log),
+        [expected],
+        "the leader's log holds the request's entry, naming the erasure column"
     );
 
     let stale = crate::compactor::ErasureRequest {
@@ -287,4 +294,17 @@ async fn the_compactors_fence_commits_an_erasure_through_the_leader() {
         "{refused:?}"
     );
     cluster.shutdown().await;
+}
+
+/// Every erasure entry `log` holds, in log order.
+fn erasures_in(log: &super::super::super::log_store::GroupLogReader) -> Vec<Erasure> {
+    (0..1_000)
+        .filter_map(|index| log.entry(index))
+        .filter_map(|entry| match entry.payload {
+            openraft::EntryPayload::Normal(GroupEntry::Control(Control::Erasure(erasure))) => {
+                Some(erasure)
+            }
+            _ => None,
+        })
+        .collect()
 }

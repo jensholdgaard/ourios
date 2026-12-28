@@ -771,6 +771,18 @@ check "RFC0065.37: the compactor mounts its certificate and the client CA" \
   "$(helm template t "$CHART" --show-only templates/compactor-deployment.yaml "${replicated_args[@]}" \
        --set compactor.wal.tls.existingSecret=compactor-tls \
      | sed -n 's/^ *secretName: "\(.*\)"$/\1/p' | tr '\n' ' ')"
+compactor_mounts() {
+  helm template t "$CHART" --show-only templates/compactor-deployment.yaml "${replicated_args[@]}" \
+    --set compactor.wal.tls.existingSecret=compactor-tls \
+    | sed -n '/^ *volumeMounts:/,/^ *volumes:/p' | grep -A2 "name: tls-" \
+    | sed -nE 's/^ *(- name|mountPath|readOnly): *//p' | tr '\n' ' '
+}
+check "RFC0065 §3.8: the compactor mounts both secrets read-only where its config names them" \
+  "tls-compaction-wal /etc/ourios-tls/compaction-wal true tls-replication-client-ca /etc/ourios-tls/replication-client-ca true " \
+  "$(compactor_mounts)"
+check_fails "RFC0065 §3.8: a non-string compactor.wal.tls.existingSecret is refused" \
+  "compactor.wal.tls.existingSecret must be a Secret name" \
+  "${replicated_args[@]}" --set compactor.wal.tls.existingSecret=false
 check_fails "RFC0065 §3.8: compactor.wal with the local WAL is refused" \
   "receiver.wal.backend is not replicated" \
   --set compactor.wal.tls.existingSecret=compactor-tls

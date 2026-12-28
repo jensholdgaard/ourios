@@ -973,7 +973,7 @@ erasure entries to and its client certificate, verified by the replicas'
 client CA. Empty unless the WAL is replicated and the certificate is set.
 */}}
 {{- define "ourios.compactionWalConfig" -}}
-{{- $secret := dig "wal" "tls" "existingSecret" "" (.Values.compactor | default dict) }}
+{{- $secret := include "ourios.secretRef" (dict "path" "compactor.wal.tls.existingSecret" "value" (dig "wal" "tls" "existingSecret" "" (.Values.compactor | default dict))) }}
 {{- if and $secret (not (include "ourios.replicatedWal" .)) }}
 {{- fail "compactor.wal.tls.existingSecret is set, but receiver.wal.backend is not replicated: only a replicated WAL takes erasure entries (RFC 0065 §3.8)" }}
 {{- end }}

@@ -59,12 +59,23 @@ pub(super) fn form(store: &Store) {
 
 /// Publishing into `store`, flushing anything buffered for 50 ms.
 pub(super) fn publishing(store: Store) -> Publishing {
+    publishing_aged(store, Duration::from_millis(50))
+}
+
+/// Publishing into `store` that, within a test, never flushes and so never
+/// announces or checkpoints: a tail replica that reads the store while
+/// the test proposes every entry itself.
+pub(super) fn holding(store: Store) -> Publishing {
+    publishing_aged(store, Duration::from_secs(3600))
+}
+
+fn publishing_aged(store: Store, max_buffer_age: Duration) -> Publishing {
     Publishing {
         store,
         voters: BTreeMap::from([(GROUP, voters())]),
         flush: FlushConfig {
             target_bytes: usize::MAX,
-            max_buffer_age: Duration::from_millis(50),
+            max_buffer_age,
             ceiling_bytes: usize::MAX,
         },
         promoted: PromotedAttributes::default(),

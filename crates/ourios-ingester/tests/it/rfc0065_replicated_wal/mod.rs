@@ -14,6 +14,10 @@
 //! RFC0065.30 run on the crate-internal cluster harness, so they are unit
 //! tests: `replicated::write::tests`, `replicated::raft::cluster::tests`,
 //! `replicated::raft::formation::tests` and `replicated::raft::flusher::tests`.
+//! RFC0065.36 runs on the crate-internal cluster: its tail arms in
+//! `replicated::raft::cluster::tests::tail`, its refusal arms in
+//! `replicated::raft::cluster::tests::propose`; its query arm (each row
+//! once, read from the file) is the querier's `rfc0065_tail_merge` tests.
 //! RFC0065.37 is a peer-protocol test over loopback mutual TLS, beside the
 //! `Tail` gate's in `replicated::raft::transport::tests::mtls`.
 //! RFC0065.33's compaction and erasure arms run beside RFC0009.2 in

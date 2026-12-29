@@ -737,3 +737,111 @@ async fn a_certificate_in_both_roles_may_do_neither() {
         TailOutcome::Denied
     );
 }
+
+/// An erase target that counts the erasures it appends.
+#[derive(Default)]
+struct Counted(std::sync::atomic::AtomicUsize);
+
+impl super::super::erase::EraseTarget for Counted {
+    fn erase(&self, _: super::super::erase::Erasing) -> super::super::erase::ErasingFuture {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            Ok(crate::replicated::raft::codec::raft_id(
+                ourios_wal::RaftLogId { term: 1, index: 7 },
+            ))
+        })
+    }
+}
+
+/// A voter serving the tail to the querier, appending erasures into a
+/// [`Counted`], and admitting `erase_clients` to `Erase` when given.
+fn counted_voter(
+    ca: &Ca,
+    dir: &Path,
+    erase_clients: Option<&'static str>,
+) -> (Arc<Counted>, std::net::SocketAddr, Serving) {
+    let target = Arc::new(Counted::default());
+    let server = ReplicationServer::<GroupSm>::default();
+    server.serve_erasures(Arc::clone(&target) as Arc<_>);
+    server.serve_tails(Arc::new(Fixed), Clients::only([QUERIER]));
+    if let Some(compactor) = erase_clients {
+        server.admit_erase_clients(Clients::only([compactor]));
+    }
+    let (incoming, addr) = bind();
+    let serving = serve_tls(server, incoming, &ca.node(dir, "voter"));
+    (target, addr, serving)
+}
+
+/// Scenario RFC0065.37 — only an erase client can erase (B12). Given one
+/// voter whose `erase_clients` lists a compactor identity and one whose
+/// lists none, when `Erase` is called by the listed identity, an unlisted
+/// compactor's, a replica's own certificate and a querier's, and the
+/// listed identity calls `Tail`, then only the listed identity's call to
+/// the first voter appends; every other call, and every call to the
+/// second voter, is `PERMISSION_DENIED` with nothing appended, and the
+/// listed identity's `Tail` call is denied too.
+#[tokio::test]
+async fn rfc0065_37_only_an_erase_client_can_erase() {
+    use std::sync::atomic::Ordering;
+
+    use super::super::erase::Outcome as EraseOutcome;
+    use super::super::tail::{Outcome as TailOutcome, TailQuery};
+
+    let ca = Ca::new();
+    let dir = TempDir::new().expect("temp");
+    let (listing, listing_addr, _listing) = counted_voter(&ca, dir.path(), Some(COMPACTOR));
+    let (empty, empty_addr, _empty) = counted_voter(&ca, dir.path(), None);
+    let peers = |tls: &TlsSettings| {
+        Peers::mutual_tls(tls).expect("peers").with_addresses([
+            ("listing".to_owned(), listing_addr.to_string()),
+            ("empty".to_owned(), empty_addr.to_string()),
+        ])
+    };
+    let commit = Duration::from_millis(500);
+    let compactor = peers(&ca.client(dir.path(), "compactor", COMPACTOR));
+    let others = [
+        (
+            "an unlisted compactor",
+            ca.client(dir.path(), "other", "spiffe://cluster/other-compactor"),
+        ),
+        ("a replica", ca.node(dir.path(), "replica")),
+        ("a querier", ca.client(dir.path(), "querier", QUERIER)),
+    ];
+
+    let erased = compactor.erase("listing", an_erasure(), commit).await;
+    assert!(
+        matches!(erased, EraseOutcome::Accepted { .. }),
+        "{erased:?}"
+    );
+    assert_eq!(
+        compactor.erase("empty", an_erasure(), commit).await,
+        EraseOutcome::Denied,
+        "no erase_clients admits no one"
+    );
+    for (who, tls) in &others {
+        for target in ["listing", "empty"] {
+            let refused = peers(tls).erase(target, an_erasure(), commit).await;
+            assert_eq!(refused, EraseOutcome::Denied, "{who} on {target}");
+        }
+    }
+    let query = TailQuery {
+        group: 0,
+        tenant: "acme".to_owned(),
+        from: 0,
+    };
+    assert_eq!(
+        compactor
+            .tail("listing", query, Duration::from_secs(5))
+            .await,
+        TailOutcome::Denied,
+        "an erase client may not read the tail"
+    );
+    assert_eq!(
+        (
+            listing.0.load(Ordering::SeqCst),
+            empty.0.load(Ordering::SeqCst)
+        ),
+        (1, 0),
+        "only the listed identity's call appended"
+    );
+}

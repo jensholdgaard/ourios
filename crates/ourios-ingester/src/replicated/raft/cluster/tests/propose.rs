@@ -35,7 +35,12 @@ async fn proposing() -> (Cluster, usize, LogId) {
 
 /// As [`proposing`], with each node's `Propose` target.
 pub(super) async fn proposing_with_targets() -> (Cluster, usize, LogId, Vec<Arc<Proposals>>) {
-    let shape = Shape::from((3, 2));
+    proposing_in(Shape::from((3, 2))).await
+}
+
+/// As [`proposing_with_targets`], on a cluster of `shape`: three voters
+/// and two tail learners, however they publish.
+pub(super) async fn proposing_in(shape: Shape) -> (Cluster, usize, LogId, Vec<Arc<Proposals>>) {
     let (cluster, _mined) = Cluster::start_mining(shape, &[GROUP], |_| Meters::global()).await;
     let mut targets = Vec::new();
     for i in 0..5 {

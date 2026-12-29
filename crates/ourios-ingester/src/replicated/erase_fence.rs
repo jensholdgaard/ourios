@@ -131,16 +131,27 @@ impl EraseFence {
 /// holds.
 #[must_use]
 pub fn unconfigured(store: Store) -> SharedErasureFence {
-    Arc::new(
-        move |_: &ErasureRequest| match store.get_blocking_opt(LAYOUT_KEY) {
-            Ok(None) => Ok(()),
-            Ok(Some(_)) => Err(format!(
-                "the store holds a replicated WAL ({LAYOUT_KEY}), and compaction.wal is not \
+    Arc::new(move |_: &ErasureRequest| match holds_layout(&store) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(format!(
+            "the store holds a replicated WAL ({LAYOUT_KEY}), and compaction.wal is not \
              configured: without erasure entries its tail replicas keep serving the rows"
-            )),
-            Err(e) => Err(format!("{LAYOUT_KEY} could not be read: {e}")),
-        },
-    )
+        )),
+        Err(e) => Err(format!("{LAYOUT_KEY} could not be read: {e}")),
+    })
+}
+
+/// Whether `store` holds the voting layout, found by listing the objects
+/// directly beside it rather than by reading it: S3 tells a caller a key is
+/// absent only if it may list it, and a listing grant can be scoped to this
+/// one directory with `s3:prefix`, where a read carries no prefix to scope.
+fn holds_layout(store: &Store) -> Result<bool, ourios_parquet::StoreError> {
+    let parent = LAYOUT_KEY.rsplit_once('/').map(|(parent, _)| parent);
+    Ok(store
+        .list_delimited_blocking(parent)?
+        .objects
+        .iter()
+        .any(|(key, _)| key == LAYOUT_KEY))
 }
 
 /// The next voter to try: the hinted one if it is a voter not yet passed
@@ -180,6 +191,14 @@ mod tests {
         let store = Store::in_memory();
         let fence = unconfigured(store.clone());
         assert_eq!(fence(&request()), Ok(()), "no replicated WAL");
+        store
+            .put_blocking(&format!("{LAYOUT_KEY}.tmp"), b"{}".to_vec())
+            .expect("a neighbour");
+        assert_eq!(
+            fence(&request()),
+            Ok(()),
+            "only the layout's own key counts"
+        );
 
         let layout = VotingLayout::new(["n0"], NonZeroU32::new(1).expect("one"), 1);
         store

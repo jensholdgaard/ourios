@@ -78,11 +78,17 @@ spec:
             # readOnlyRootFilesystem is on, so give the process a writable /tmp.
             - name: tmp
               mountPath: /tmp
+            {{- with include "ourios.compactionWalTlsVolumeMounts" . }}
+            {{- . | trim | nindent 12 }}
+            {{- end }}
       volumes:
         {{- include "ourios.configVolume" (dict "root" . "role" "compactor") | nindent 8 }}
         - name: tmp
           emptyDir: {}
         {{- include "ourios.dataVolume" . | nindent 8 }}
+        {{- with include "ourios.compactionWalTlsVolumes" . }}
+        {{- . | trim | nindent 8 }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

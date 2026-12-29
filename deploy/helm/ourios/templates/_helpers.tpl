@@ -245,6 +245,9 @@ compaction:
 compaction:
   enabled: true
   interval_secs: {{ $.Values.compactor.intervalSecs }}
+  {{- with include "ourios.compactionWalConfig" $ }}
+  {{- . | trim | nindent 2 }}
+  {{- end }}
 {{- else }}
 {{- fail (printf "ourios.config: unknown role %q" $role) }}
 {{- end }}
@@ -961,6 +964,52 @@ wal:
       cert_file: "/etc/ourios-tls/replication/tls.crt"
       key_file: "/etc/ourios-tls/replication/tls.key"
       client_ca_file: "/etc/ourios-tls/replication-client-ca/{{ dig "tls" "clientCA" "key" "ca.crt" $r }}"
+{{- end }}
+{{- end }}
+
+{{/*
+The compactor's `wal` block (RFC 0065 §3.8): the voters it proposes its
+erasure entries to and its client certificate, verified by the replicas'
+client CA. Empty unless the WAL is replicated and the certificate is set.
+*/}}
+{{- define "ourios.compactionWalConfig" -}}
+{{- $secret := include "ourios.secretRef" (dict "path" "compactor.wal.tls.existingSecret" "value" (dig "wal" "tls" "existingSecret" "" (.Values.compactor | default dict))) }}
+{{- if and $secret (not (include "ourios.replicatedWal" .)) }}
+{{- fail "compactor.wal.tls.existingSecret is set, but receiver.wal.backend is not replicated: only a replicated WAL takes erasure entries (RFC 0065 §3.8)" }}
+{{- end }}
+{{- if $secret }}
+wal:
+  peers: {{ include "ourios.walPeers" (dict "root" . "component" "receiver" "replicas" .Values.receiver.replicas) | quote }}
+  tls:
+    cert_file: "/etc/ourios-tls/compaction-wal/tls.crt"
+    key_file: "/etc/ourios-tls/compaction-wal/tls.key"
+    client_ca_file: "/etc/ourios-tls/replication-client-ca/{{ dig "tls" "clientCA" "key" "ca.crt" .Values.receiver.wal.replicated }}"
+{{- end }}
+{{- end }}
+
+{{/*
+The compactor's erasure-entry certificate volumes and mounts, empty
+without compactor.wal.tls.existingSecret.
+*/}}
+{{- define "ourios.compactionWalTlsVolumes" -}}
+{{- with include "ourios.compactionWalConfig" . }}
+- name: tls-compaction-wal
+  secret:
+    secretName: {{ $.Values.compactor.wal.tls.existingSecret | quote }}
+- name: tls-replication-client-ca
+  secret:
+    secretName: {{ $.Values.receiver.wal.replicated.tls.clientCA.existingSecret | quote }}
+{{- end }}
+{{- end }}
+
+{{- define "ourios.compactionWalTlsVolumeMounts" -}}
+{{- with include "ourios.compactionWalConfig" . }}
+- name: tls-compaction-wal
+  mountPath: /etc/ourios-tls/compaction-wal
+  readOnly: true
+- name: tls-replication-client-ca
+  mountPath: /etc/ourios-tls/replication-client-ca
+  readOnly: true
 {{- end }}
 {{- end }}
 

@@ -415,7 +415,7 @@ cleanly:
 | --------- | ----------------------------------------------------------------------------------------------------------- | ------------- |
 | querier   | `GetObject` on `data/*`, `audit/*`; `ListBucket` for `data/*`, `audit/*` (see cache note)                    | no            |
 | receiver  | `PutObject` on `data/*`, `audit/*`, `miner/*`; `GetObject` on `miner/*`; `ListBucket` for `miner/*`; for a bootstrap only, `ListBucket` and reads on `data/` and `audit/` (see below); with the replicated WAL, `GetObject` and `PutObject` on `wal/*` and `DeleteObject` on `wal/log_ids.json` only (see below) | `wal/log_ids.json` only, replicated WAL |
-| compactor | `GetObject`, `PutObject`, `DeleteObject` on `data/*`, `erasure/*`, `backfill/*`; `PutObject` on `audit/*`; `ListBucket` for `data/*`, `erasure/*`, `backfill/*` | **only one** |
+| compactor | `GetObject`, `PutObject`, `DeleteObject` on `data/*`, `erasure/*`, `backfill/*`; `PutObject` on `audit/*`; `ListBucket` for `data/*`, `erasure/*`, `backfill/*`; `GetObject` on `wal/replicated/cluster.json` and `ListBucket` for `wal/replicated/` only (see below) | **only one** |
 
 Every key lives under one of six top-level prefixes, each written by one
 role:
@@ -694,11 +694,21 @@ delete, scoped to the prefixes it deletes in and never `miner/`:
     },
     {
       "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::<bucket>/<prefix>/wal/replicated/cluster.json"
+    },
+    {
+      "Effect": "Allow",
       "Action": "s3:ListBucket",
       "Resource": "arn:aws:s3:::<bucket>",
       "Condition": {
         "StringLike": {
-          "s3:prefix": ["<prefix>/data/*", "<prefix>/erasure/*", "<prefix>/backfill/*"]
+          "s3:prefix": [
+            "<prefix>/data/*",
+            "<prefix>/erasure/*",
+            "<prefix>/backfill/*",
+            "<prefix>/wal/replicated/"
+          ]
         }
       }
     },
@@ -710,6 +720,17 @@ delete, scoped to the prefixes it deletes in and never `miner/`:
   ]
 }
 ```
+
+Before each erasure the compactor looks for the replicated WAL's voting
+layout, `wal/replicated/cluster.json` (RFC 0065 §3.8): it names the voters
+`compaction.wal` proposes the erasure entries to, and without
+`compaction.wal` its presence holds the erasure pending. A compactor
+without `compaction.wal` finds it by listing `wal/replicated/` one level
+deep, which the `ListBucket` grant allows for exactly that prefix (S3
+tells a caller a key is absent only if it may list it); one with
+`compaction.wal` reads it. The listing grant is needed with the local WAL too,
+where the object is absent: a denied listing leaves every erasure pending.
+Neither writes or deletes anything under `wal/`.
 
 The querier's, with the optional template-map cache grant. The
 `wal/replicated/` read is for the replicated backend, whose layout,
@@ -849,6 +870,7 @@ is intentionally out of scope. Tune the cadence via `compactor.intervalSecs`.
 | `querier.defaultWindowSecs` | `3600` | Default look-back for a query with no `range(...)`. |
 | `compactor.enabled` | `true` | Dedicated singleton compactor Deployment. Setting `false` **fails render** (the only sweeper — hazard #4). |
 | `compactor.intervalSecs` | `300` | Compaction sweep cadence (used only by the dedicated compactor). |
+| `compactor.wal.tls.existingSecret` | `""` | With `receiver.wal.backend: replicated`, a `kubernetes.io/tls` Secret holding the compactor's client certificate for `Erase` (RFC 0065 §3.8). It must chain to `receiver.wal.replicated.tls.clientCA`, which also verifies the voters, and its identity must be in `eraseClients`. Unset, the compactor still compacts but leaves every erasure pending, naming `compaction.wal`. Refused with the local WAL. |
 | `serviceAccount.create` / `.automount` / `.name` | `true` / `true` / `""` | The shared ServiceAccount, used by every role without its own. |
 | `serviceAccount.annotations` | `{}` | AWS EKS IRSA `eks.amazonaws.com/role-arn` goes here (alternative to `storage.s3.existingSecret`). One identity for all roles — prefer the per-role split. |
 | `<role>.serviceAccount.create` | `false` | Role-scoped ServiceAccount for `receiver`/`querier`/`compactor` — the least-privilege IAM seam ("Per-role IAM" above). `false` falls back to the shared `serviceAccount`. |

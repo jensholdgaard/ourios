@@ -1,0 +1,16 @@
+storage:
+  backend: "s3"
+  s3:
+    bucket: "b"
+    access_key_id: "${env:OURIOS_S3_ACCESS_KEY_ID:-}"
+    secret_access_key: "${env:OURIOS_S3_SECRET_ACCESS_KEY:-}"
+    session_token: "${env:OURIOS_S3_SESSION_TOKEN:-}"
+compaction:
+  enabled: true
+  interval_secs: 300
+  wal:
+    peers: "t-ourios-receiver-0=t-ourios-receiver-0.t-ourios-receiver-headless.default.svc.cluster.local:4320,t-ourios-receiver-1=t-ourios-receiver-1.t-ourios-receiver-headless.default.svc.cluster.local:4320,t-ourios-receiver-2=t-ourios-receiver-2.t-ourios-receiver-headless.default.svc.cluster.local:4320"
+    tls:
+      cert_file: "/etc/ourios-tls/compaction-wal/tls.crt"
+      key_file: "/etc/ourios-tls/compaction-wal/tls.key"
+      client_ca_file: "/etc/ourios-tls/replication-client-ca/ca.crt"

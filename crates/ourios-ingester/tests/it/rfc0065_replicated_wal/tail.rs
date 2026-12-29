@@ -135,23 +135,26 @@ fn rfc0065_22_a_backlog_drains_while_ingest_continues() {
 /// Given published rows above the checkpoint and a flusher paused before
 /// its published entry commits, when an erasure completes and the flusher
 /// resumes, then no erased row is returned: the rewritten file answers.
+/// The tail arms run in `replicated::raft::cluster::tests::tail`; this is
+/// the query arm, the resumed publication answered by the rewritten file.
 #[test]
-#[ignore = "RFC0065.28 stub — implemented with erasure entries"]
+#[ignore = "RFC0065.28 stub — the store arm, a query after the resumed publication"]
 fn rfc0065_28_no_erased_row_returns_with_the_store_reachable() {
     todo!(
         "RFC0065.28 — with the store reachable, the rewritten file answers for the \
-         erased conversation and no tail replica serves its rows"
+         erased conversation after the paused publication resumes"
     );
 }
 
 /// Scenario RFC0065.28 — the tail never resurrects an erased row, store outage.
-/// During an outage the rewritten file is named in `parquet_unavailable`
-/// and no tail replica serves the erased rows.
+/// During an outage the rewritten file is named in `parquet_unavailable`;
+/// that no tail replica serves the erased rows meanwhile runs in
+/// `replicated::raft::cluster::tests::tail`.
 #[test]
-#[ignore = "RFC0065.28 stub — implemented with erasure entries"]
+#[ignore = "RFC0065.28 stub — the store arm, a query during an outage after the resumed publication"]
 fn rfc0065_28_no_erased_row_returns_during_a_store_outage() {
     todo!(
         "RFC0065.28 — during the outage the rewritten file is named in \
-         `parquet_unavailable` and no tail replica serves the erased rows"
+         `parquet_unavailable` after the paused publication resumes"
     );
 }

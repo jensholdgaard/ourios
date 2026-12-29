@@ -240,18 +240,21 @@ struct ProposedTail {
     leader: usize,
     cut: super::super::super::types::LogId,
     reads: TailReads,
+    targets: Vec<Arc<super::super::super::proposals::Proposals>>,
 }
 
 impl ProposedTail {
     async fn start() -> Self {
+        Self::reading(formed_store()).await
+    }
+
+    /// As [`Self::start`], tail replica 4 reading `store`.
+    async fn reading(store: ourios_parquet::Store) -> Self {
         let shape = Shape {
-            publishing: vec![
-                Arc::new(holding(formed_store())),
-                Arc::new(holding(formed_store())),
-            ],
+            publishing: vec![Arc::new(holding(formed_store())), Arc::new(holding(store))],
             ..Shape::from((3, 2))
         };
-        let (cluster, leader, cut, _) = super::propose::proposing_in(shape).await;
+        let (cluster, leader, cut, targets) = super::propose::proposing_in(shape).await;
         for i in 0..5 {
             let host = &cluster.node(i).host;
             host.server()
@@ -263,7 +266,14 @@ impl ProposedTail {
             leader,
             cut,
             reads,
+            targets,
         }
+    }
+
+    /// The positions of acme's rows served at a read point fixed now.
+    async fn serving(&self) -> Vec<(u64, u32)> {
+        let read = self.tail(0).await.read;
+        scanned(&self.reads, read).await
     }
 
     async fn tail(&self, from: u64) -> TailPoint {
@@ -275,8 +285,8 @@ impl ProposedTail {
         self.reads.tail(query).await.expect("a read point")
     }
 
-    /// Propose `entry` as the flusher; it must be appended.
-    async fn propose(&self, entry: super::super::super::transport::propose::ProposedEntry) {
+    /// Propose `entry` as the flusher; it must be appended, and its index.
+    async fn propose(&self, entry: super::super::super::transport::propose::ProposedEntry) -> u64 {
         use super::super::super::transport::propose::{Outcome, Report};
 
         let report = Report {
@@ -295,20 +305,73 @@ impl ProposedTail {
                 std::time::Duration::from_secs(5),
             )
             .await;
-        assert!(
-            matches!(outcome, Outcome::Accepted { appended: Some(_) }),
-            "{outcome:?}"
-        );
+        let Outcome::Accepted {
+            appended: Some(appended),
+        } = outcome
+        else {
+            panic!("appended, not {outcome:?}");
+        };
+        appended.index
+    }
+
+    /// Every node also answers `Erase` from anyone, reading erasure markers
+    /// in the store returned, every tenant routed to [`GROUP`].
+    fn erasing(&self) -> ourios_parquet::Store {
+        use super::super::super::erasures::Erasures;
+        use super::super::super::transport::tail::Clients;
+
+        let markers = ourios_parquet::Store::in_memory();
+        let one = std::num::NonZeroU32::new(1).expect("one");
+        let layout = crate::replicated::layout::VotingLayout::new(["n0", "n1", "n2"], one, 3);
+        for (i, target) in self.targets.iter().enumerate() {
+            let server = self.cluster.node(i).host.server();
+            server.admit_erase_clients(Clients::anyone());
+            let erasures = Erasures::new(Arc::clone(target), layout.clone(), markers.clone());
+            server.serve_erasures(Arc::new(erasures));
+        }
+        markers
+    }
+
+    /// Call `Erase` with `erasure` on the leader, as the compactor's fence.
+    async fn erase(
+        &self,
+        erasure: ourios_wal::Erasure,
+    ) -> super::super::super::transport::erase::Outcome {
+        use super::super::super::transport::erase::EraseRequest;
+
+        let to = super::name(self.cluster.id(self.leader));
+        self.cluster
+            .peers()
+            .erase(
+                &to,
+                EraseRequest::of(GROUP, erasure),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+    }
+
+    /// Commit acme's five `lines` in `conversation` as one batch; its index.
+    async fn commit(&self, conversation: &str, lines: &[&str], at: u64) -> u64 {
+        use super::super::super::mining::tests::conversation_batch_at;
+
+        let entry = conversation_batch_at(time(at), "acme", conversation, lines);
+        commit_all(&self.cluster, self.leader, &[entry]).await
     }
 
     /// A published entry naming the whole batch `back` entries before the
     /// last, in [`PUBLISHED_KEY`].
     fn batch(&self, back: u64) -> super::super::super::transport::propose::ProposedEntry {
+        self.batch_at(self.cut.index - back)
+    }
+
+    /// A published entry naming the whole five-row batch at `seq`, in
+    /// [`PUBLISHED_KEY`].
+    fn batch_at(&self, seq: u64) -> super::super::super::transport::propose::ProposedEntry {
         super::super::super::transport::propose::ProposedEntry::Published(ourios_wal::Published {
             proposer: *self.cluster.id(3).uuid().as_bytes(),
             key: PUBLISHED_KEY.to_owned(),
             runs: vec![ourios_wal::PublishedRun {
-                seq: self.cut.index - back,
+                seq,
                 first_index: 0,
                 count: 5,
             }],
@@ -388,4 +451,122 @@ async fn rfc0065_36_a_published_row_is_served_from_the_store_only() {
         after.published
     );
     group.cluster.shutdown().await;
+}
+
+/// The erasure of acme's `conversation`, requested in `markers`.
+fn requested(markers: &ourios_parquet::Store, conversation: &str) -> ourios_wal::Erasure {
+    crate::compactor::request_erasure(markers, "acme", conversation).expect("request");
+    let pending = crate::compactor::pending_erasure(markers, "acme", conversation)
+        .expect("read")
+        .expect("requested");
+    ourios_wal::Erasure {
+        request: pending.requested_at_unix_nanos,
+        tenant: "acme".to_owned(),
+        column: "attr.gen_ai.conversation.id".to_owned(),
+        value: conversation.to_owned(),
+    }
+}
+
+/// The five positions of the batch at `seq`.
+fn batch_rows(seq: u64) -> Vec<(u64, u32)> {
+    (0..5).map(|index| (seq, index)).collect()
+}
+
+/// Scenario RFC0065.28 — the tail never resurrects an erased row, the tail
+/// arms on a running group. A conversation's rows the flusher has stored
+/// but not yet announced (its published entry paused) leave the tail when
+/// the erasure's first entry commits; a matching row acknowledged after
+/// that entry is served until the confirming second entry commits; the
+/// paused published entry then commits and none of them returns; and once
+/// the erasure is done a delayed `Erase` is refused `not_pending` with
+/// nothing appended, so the conversation's rows acknowledged afterwards
+/// are served; none returns while the tail replica's store is down. Its
+/// store arms (the rewritten file answers; during an outage it is named in
+/// `parquet_unavailable`) are the compactor's and the querier's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rfc0065_28_the_tail_never_resurrects_an_erased_row() {
+    use super::super::super::mining::GroupLogRead as _;
+    use super::super::super::transport::erase::Outcome;
+
+    let (store, outage) = super::super::super::log_ids::gated::with_outage(formed_store());
+    let group = ProposedTail::reading(store).await;
+    let markers = group.erasing();
+    let lines = corpus();
+    let every = group.rows_of(&[0, 1, 2, 3]);
+    let erased = group.commit("c-1", &lines[20..25], 30).await;
+    let kept = group.commit("c-2", &lines[25..30], 31).await;
+    let served = |extra: &[u64]| {
+        let mut rows = every.clone();
+        rows.extend(extra.iter().flat_map(|&seq| batch_rows(seq)));
+        rows
+    };
+    let erasure = requested(&markers, "c-1");
+
+    let first = group.erase(erasure.clone()).await;
+    assert!(matches!(first, Outcome::Accepted { .. }), "{first:?}");
+    assert_eq!(group.serving().await, served(&[kept]), "c-1 left");
+
+    let late = group.commit("c-1", &lines[30..35], 32).await;
+    assert_eq!(
+        group.serving().await,
+        served(&[kept, late]),
+        "a row acknowledged after the first entry is served"
+    );
+    let second = group.erase(erasure.clone()).await;
+    assert!(matches!(second, Outcome::Accepted { .. }), "{second:?}");
+    assert_eq!(
+        group.serving().await,
+        served(&[kept]),
+        "until the confirming entry commits"
+    );
+
+    let resumed = group.batch_at(erased);
+    let published = group.propose(resumed).await;
+    let after = group.tail(0).await;
+    assert_eq!(after.published, [PUBLISHED_KEY]);
+    assert_eq!(scanned(&group.reads, after.read).await, served(&[kept]));
+    outage.begin();
+    assert_eq!(
+        scanned(&group.reads, after.read).await,
+        served(&[kept]),
+        "nor during a store outage"
+    );
+    outage.end();
+
+    assert_eq!(
+        group.erase(done(&markers, "c-1")).await,
+        Outcome::NotPending
+    );
+    let log = group
+        .cluster
+        .node(group.leader)
+        .host
+        .log(GROUP)
+        .expect("hosted");
+    assert!(log.entry(published + 1).is_none(), "nothing appended");
+    let afterwards = group.commit("c-1", &lines[35..40], 33).await;
+    assert_eq!(
+        group.serving().await,
+        served(&[kept, afterwards]),
+        "rows acknowledged after the erasure are served"
+    );
+    group.cluster.shutdown().await;
+}
+
+/// The erasure of acme's `conversation`, its rows phase done, as its
+/// marker then stands.
+fn done(markers: &ourios_parquet::Store, conversation: &str) -> ourios_wal::Erasure {
+    let marker = crate::compactor::erasure_marker_key("acme", conversation);
+    markers
+        .put_blocking(&marker, br#"{"phase":"tuples"}"#.to_vec())
+        .expect("done");
+    let pending = crate::compactor::pending_erasure(markers, "acme", conversation)
+        .expect("read")
+        .expect("still requested");
+    ourios_wal::Erasure {
+        request: pending.requested_at_unix_nanos,
+        tenant: "acme".to_owned(),
+        column: "attr.gen_ai.conversation.id".to_owned(),
+        value: conversation.to_owned(),
+    }
 }

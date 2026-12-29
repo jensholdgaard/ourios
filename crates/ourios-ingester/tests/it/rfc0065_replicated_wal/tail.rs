@@ -130,28 +130,3 @@ fn rfc0065_22_a_backlog_drains_while_ingest_continues() {
          a `count` over the window is unchanged before, during and after"
     );
 }
-
-/// Scenario RFC0065.28 — the tail never resurrects an erased row, store reachable.
-/// Given published rows above the checkpoint and a flusher paused before
-/// its published entry commits, when an erasure completes and the flusher
-/// resumes, then no erased row is returned: the rewritten file answers.
-#[test]
-#[ignore = "RFC0065.28 stub — implemented with erasure entries"]
-fn rfc0065_28_no_erased_row_returns_with_the_store_reachable() {
-    todo!(
-        "RFC0065.28 — with the store reachable, the rewritten file answers for the \
-         erased conversation and no tail replica serves its rows"
-    );
-}
-
-/// Scenario RFC0065.28 — the tail never resurrects an erased row, store outage.
-/// During an outage the rewritten file is named in `parquet_unavailable`
-/// and no tail replica serves the erased rows.
-#[test]
-#[ignore = "RFC0065.28 stub — implemented with erasure entries"]
-fn rfc0065_28_no_erased_row_returns_during_a_store_outage() {
-    todo!(
-        "RFC0065.28 — during the outage the rewritten file is named in \
-         `parquet_unavailable` and no tail replica serves the erased rows"
-    );
-}

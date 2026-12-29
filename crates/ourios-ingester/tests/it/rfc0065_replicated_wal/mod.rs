@@ -14,6 +14,11 @@
 //! RFC0065.30 run on the crate-internal cluster harness, so they are unit
 //! tests: `replicated::write::tests`, `replicated::raft::cluster::tests`,
 //! `replicated::raft::formation::tests` and `replicated::raft::flusher::tests`.
+//! RFC0065.28's tail arms (with the store reachable and during an outage)
+//! run on the crate-internal cluster in
+//! `replicated::raft::cluster::tests::tail`; its store arms are the
+//! compactor's fence tests (`compactor::erasure_late_tests`) and the
+//! querier's outage tests (`parquet_unavailable`).
 //! RFC0065.36 runs on the crate-internal cluster: its tail arms in
 //! `replicated::raft::cluster::tests::tail`, its refusal arms in
 //! `replicated::raft::cluster::tests::propose`; its query arm (each row

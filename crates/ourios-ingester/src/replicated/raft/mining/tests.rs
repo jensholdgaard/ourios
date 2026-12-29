@@ -7,7 +7,7 @@ use openraft::EntryPayload;
 use openraft::storage::{IOFlushed, RaftLogStorage as _, RaftStateMachine as _};
 use openraft::type_config::TypeConfigExt as _;
 use openraft::vote::leader_id_std::CommittedLeaderId;
-use opentelemetry_proto::tonic::common::v1::{AnyValue, any_value::Value};
+use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value::Value};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use ourios_core::audit::{AuditPayload, TemplateChange};
 use ourios_wal::{Control, MinerConfigV1, UpstreamTemplates};
@@ -56,12 +56,18 @@ pub(in crate::replicated::raft) fn log_id(index: u64) -> LogId {
 }
 
 fn export(lines: &[&str]) -> Vec<u8> {
+    export_with(lines, &[])
+}
+
+/// An export of `lines`, every record carrying `attributes`.
+fn export_with(lines: &[&str], attributes: &[KeyValue]) -> Vec<u8> {
     let log_records = lines
         .iter()
         .map(|line| LogRecord {
             body: Some(AnyValue {
                 value: Some(Value::StringValue((*line).to_owned())),
             }),
+            attributes: attributes.to_vec(),
             ..Default::default()
         })
         .collect();
@@ -96,6 +102,24 @@ pub(in crate::replicated::raft) fn batch_at(
     lines: &[&str],
 ) -> GroupEntry {
     framed_at(time, tenant, &export(lines))
+}
+
+/// [`batch_at`] with every record in `conversation`: its
+/// `gen_ai.conversation.id` attribute, the column an erasure matches.
+pub(in crate::replicated::raft) fn conversation_batch_at(
+    time: BatchTime,
+    tenant: &str,
+    conversation: &str,
+    lines: &[&str],
+) -> GroupEntry {
+    let attribute = KeyValue {
+        key: "gen_ai.conversation.id".to_owned(),
+        value: Some(AnyValue {
+            value: Some(Value::StringValue(conversation.to_owned())),
+        }),
+        ..Default::default()
+    };
+    framed_at(time, tenant, &export_with(lines, &[attribute]))
 }
 
 pub(in crate::replicated::raft) fn block(after: u64, through: u64) -> GroupEntry {

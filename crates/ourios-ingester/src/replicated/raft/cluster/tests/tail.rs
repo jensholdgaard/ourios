@@ -207,17 +207,24 @@ async fn a_voter_serves_no_tail() {
     cluster.shutdown().await;
 }
 
-/// How many of acme's rows `reads` serves at `read`, over every page.
-async fn scanned(reads: &TailReads, read: u64) -> usize {
-    let (mut after, mut rows) = (None, 0);
+/// The `(seq, index)` positions of acme's rows `reads` serves at `read`,
+/// over every page, in the order served.
+async fn scanned(reads: &TailReads, read: u64) -> Vec<(u64, u32)> {
+    use ourios_parquet::reader::{ShapeValidation, batch_to_mined_records};
+
+    let (mut after, mut positions) = (None, Vec::new());
     loop {
         let page = reads.scan(acme_scan(read, after)).await.expect("a page");
         for batch in ipc::decode(&page.rows).expect("an arrow stream") {
-            rows += batch.num_rows();
+            let rows = batch_to_mined_records(&batch, 0, ShapeValidation::Skip).expect("rows");
+            positions.extend(rows.iter().map(|row| {
+                let at = row.ingest_position.expect("a tail row's position");
+                (at.seq, at.index)
+            }));
         }
         match page.next {
             Some(next) => after = Some(next),
-            None => break rows,
+            None => break positions,
         }
     }
 }
@@ -308,6 +315,16 @@ impl ProposedTail {
         })
     }
 
+    /// Every position of the batches `back` entries before the last, in
+    /// log order: each batch holds five rows.
+    fn rows_of(&self, backs: &[u64]) -> Vec<(u64, u32)> {
+        let mut seqs: Vec<u64> = backs.iter().map(|back| self.cut.index - back).collect();
+        seqs.sort_unstable();
+        seqs.into_iter()
+            .flat_map(|seq| (0..5).map(move |index| (seq, index)))
+            .collect()
+    }
+
     /// A checkpoint at the last batch, past every published entry's runs.
     fn checkpoint(&self) -> super::super::super::transport::propose::ProposedEntry {
         super::super::super::transport::propose::ProposedEntry::Checkpoint(
@@ -333,26 +350,30 @@ async fn rfc0065_36_a_published_row_is_served_from_the_store_only() {
     let group = ProposedTail::start().await;
     let before = group.tail(0).await;
     assert!(before.published.is_empty(), "nothing published yet");
-    assert_eq!(scanned(&group.reads, before.read).await, 20);
+    let every = group.rows_of(&[0, 1, 2, 3]);
+    assert_eq!(scanned(&group.reads, before.read).await, every);
 
     group.propose(group.batch(3)).await;
     let once = group.tail(0).await;
     assert_eq!(once.published, [PUBLISHED_KEY], "the file's key");
     assert_eq!(
         scanned(&group.reads, once.read).await,
-        15,
-        "its rows are the file's"
+        group.rows_of(&[0, 1, 2]),
+        "exactly the batch it names is the file's"
     );
     assert_eq!(
         scanned(&group.reads, before.read).await,
-        20,
+        every,
         "a scan below the entry still gets them"
     );
 
     group.propose(group.batch(2)).await;
     let twice = group.tail(0).await;
     assert_eq!(twice.published, [PUBLISHED_KEY], "named once");
-    assert_eq!(scanned(&group.reads, twice.read).await, 10);
+    assert_eq!(
+        scanned(&group.reads, twice.read).await,
+        group.rows_of(&[0, 1])
+    );
 
     group.propose(group.checkpoint()).await;
     // A querier reads the tail from the store's checkpoint on.

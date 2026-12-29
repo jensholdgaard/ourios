@@ -521,3 +521,74 @@ async fn the_leader_keeps_the_report_it_accepts_for_the_top_up() {
     assert_eq!(reports.latest(), Some(kept), "a stale report is not kept");
     cluster.shutdown().await;
 }
+
+/// Scenario RFC0065.36, the refusal arms (§6.8): once a checkpoint has
+/// committed, a published entry proposed by a replica that is not the
+/// flusher, one naming a batch at or below that checkpoint, and one whose
+/// runs are out of order are each refused, with nothing appended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rfc0065_36_a_bad_published_entry_is_refused_with_nothing_appended() {
+    let (cluster, leader, cut) = proposing().await;
+    let Outcome::Accepted {
+        appended: Some(checkpoint),
+    } = propose(&cluster, leader, &report(cluster.id(3), cut)).await
+    else {
+        panic!("the checkpoint is appended");
+    };
+    applied_everywhere(&cluster, cut).await;
+    let run = |seq, first_index| ourios_wal::PublishedRun {
+        seq,
+        first_index,
+        count: 1,
+    };
+    let published = |proposer: usize, runs| {
+        ProposedEntry::Published(ourios_wal::Published {
+            proposer: *cluster.id(proposer).uuid().as_bytes(),
+            key: "data/tenant_id=acme/f.parquet".to_owned(),
+            runs,
+        })
+    };
+    let by = |proposer: usize, entry| Report {
+        entry: Some(entry),
+        ..report(cluster.id(proposer), cut)
+    };
+    let log = cluster.node(leader).host.log(GROUP).expect("hosted");
+
+    let not_flusher = propose(
+        &cluster,
+        leader,
+        &by(4, published(4, vec![run(cut.index, 0)])),
+    )
+    .await;
+    let below = propose(
+        &cluster,
+        leader,
+        &by(3, published(3, vec![run(cut.index, 0)])),
+    )
+    .await;
+    let mut out_of_order = by(3, published(3, Vec::new())).request(GROUP);
+    out_of_order.entry = Some(
+        Control::Published(ourios_wal::Published {
+            proposer: *cluster.id(3).uuid().as_bytes(),
+            key: "data/tenant_id=acme/f.parquet".to_owned(),
+            runs: vec![run(cut.index, 0), run(cut.index - 1, 0)],
+        })
+        .to_bytes(),
+    );
+    let out_of_order = cluster
+        .peers()
+        .propose(&name(cluster.id(leader)), out_of_order, COMMIT)
+        .await;
+
+    assert_eq!(not_flusher, Outcome::NotFlusher);
+    assert!(matches!(below, Outcome::Stale(_)), "{below:?}");
+    assert!(
+        matches!(out_of_order, Outcome::Malformed(_)),
+        "{out_of_order:?}"
+    );
+    assert!(
+        log.entry(checkpoint.index + 1).is_none(),
+        "nothing appended past the checkpoint"
+    );
+    cluster.shutdown().await;
+}

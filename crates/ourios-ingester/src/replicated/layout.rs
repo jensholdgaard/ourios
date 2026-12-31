@@ -18,6 +18,24 @@ use super::placement::{group_of, place};
 /// The layout object's key under the store root.
 pub const LAYOUT_KEY: &str = "wal/replicated/cluster.json";
 
+/// Whether `store` holds the voting layout ([`LAYOUT_KEY`]), found by listing
+/// the objects directly beside it rather than by reading it: S3 tells a
+/// caller a key is absent only if it may list it, and a listing grant can be
+/// scoped to this one directory with `s3:prefix`, where a read carries no
+/// prefix to scope (RFC 0065 §3.8).
+///
+/// # Errors
+///
+/// The listing failed, a denied one included: never read as an absence.
+pub fn holds_layout(store: &Store) -> Result<bool, StoreError> {
+    let parent = LAYOUT_KEY.rsplit_once('/').map(|(parent, _)| parent);
+    Ok(store
+        .list_delimited_blocking(parent)?
+        .objects
+        .iter()
+        .any(|(key, _)| key == LAYOUT_KEY))
+}
+
 /// The layout format this build reads and writes. Any change to the
 /// recorded fields bumps it, and a reader rejects every other format.
 pub const LAYOUT_FORMAT: u32 = 1;
@@ -590,5 +608,102 @@ mod tests {
         let err = check_recorded(&store, &layout(&["a", "b", "c"], 16, 3)).expect_err("refused");
         assert!(matches!(err, LayoutError::NoConditionalUpdate), "{err}");
         assert!(keys(&store).is_empty(), "{:?}", keys(&store));
+    }
+
+    /// A backend that refuses every read and serves every listing, as S3
+    /// does under a policy granting `ListBucket` on `wal/replicated/` and no
+    /// read of an absent layout.
+    #[derive(Debug)]
+    struct ReadsDenied(std::sync::Arc<dyn object_store::ObjectStore>);
+
+    impl std::fmt::Display for ReadsDenied {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("ReadsDenied")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for ReadsDenied {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.0.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.0.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            _: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            Err(object_store::Error::PermissionDenied {
+                path: location.to_string(),
+                source: "no read grant".into(),
+            })
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.0.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.0.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.0.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.0.copy_opts(from, to, options).await
+        }
+    }
+
+    /// RFC 0065 §3.8: the layout is found by listing, so a store that
+    /// denies reads answers whether it holds one; a neighbouring key is not
+    /// the layout.
+    #[test]
+    fn the_layout_is_found_by_listing_not_reading() {
+        let store = Store::in_memory();
+        let denied = store
+            .clone()
+            .wrap_backend(|inner| std::sync::Arc::new(ReadsDenied(inner)));
+        store
+            .put_blocking(&format!("{LAYOUT_KEY}.tmp"), b"{}".to_vec())
+            .expect("a neighbour");
+        assert_eq!(holds_layout(&denied).ok(), Some(false), "no layout");
+
+        let encoded = layout(&["a", "b", "c"], 16, 3).encode().expect("encode");
+        store.put_blocking(LAYOUT_KEY, encoded).expect("layout");
+        assert_eq!(holds_layout(&denied).ok(), Some(true), "the layout");
     }
 }

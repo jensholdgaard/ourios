@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use ourios_core::tenant::TenantId;
-use ourios_ingester::replicated::layout::LAYOUT_KEY;
+use ourios_ingester::replicated::layout::{LAYOUT_KEY, holds_layout};
 use ourios_ingester::replicated::raft::tailing::READ_PATIENCE;
 use ourios_ingester::replicated::raft::transport::Peers;
 use ourios_ingester::replicated::tail_client::{self, TailFailure, TailReader};
@@ -133,14 +133,14 @@ impl NoReplicatedLayout {
     /// A store holding a replicated layout, naming the missing
     /// `querier.tail`, or a layout read the store refuses or fails.
     pub async fn at_start(&self) -> Result<(), String> {
-        match absent(self.0.get(LAYOUT_KEY).await) {
+        match layout_absent(listed(&self.0).await) {
             Ok(()) => Ok(()),
             Err(Layout::Present) => Err(format!(
                 "the store holds a replicated WAL ({LAYOUT_KEY}), and querier.tail is not \
                  set: without it, queries would miss acknowledged records not yet published \
                  (RFC 0065 §3.8)"
             )),
-            Err(Layout::Unreadable(e)) => Err(format!("querier: read {LAYOUT_KEY}: {e}")),
+            Err(Layout::Unreadable(e)) => Err(format!("querier: look for {LAYOUT_KEY}: {e}")),
         }
     }
 }
@@ -148,7 +148,7 @@ impl NoReplicatedLayout {
 impl NoTailCheck for NoReplicatedLayout {
     fn check(&self) -> TailFuture<'_, ()> {
         Box::pin(async move {
-            absent(self.0.get(LAYOUT_KEY).await).map_err(|layout| match layout {
+            layout_absent(listed(&self.0).await).map_err(|layout| match layout {
                 Layout::Present => TailError::NotConfigured,
                 Layout::Unreadable(_) => TailError::LayoutUnavailable,
             })
@@ -164,6 +164,24 @@ enum Layout {
     Unreadable(StoreError),
 }
 
+/// Whether `store` holds the replicated layout, by the listing
+/// [`holds_layout`] makes, off the runtime's workers.
+async fn listed(store: &Store) -> Result<bool, StoreError> {
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || holds_layout(&store))
+        .await
+        .unwrap_or_else(|e| Err(StoreError::Config(format!("layout listing: {e}"))))
+}
+
+fn layout_absent(listed: Result<bool, StoreError>) -> Result<(), Layout> {
+    match listed {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(Layout::Present),
+        Err(e) => Err(Layout::Unreadable(e)),
+    }
+}
+
+#[cfg(test)]
 fn absent(read: Result<Vec<u8>, StoreError>) -> Result<(), Layout> {
     match read {
         Ok(_) => Err(Layout::Present),
@@ -191,7 +209,7 @@ mod tests {
     use ourios_parquet::{Store, StoreError};
     use ourios_querier::tail::{NoTailCheck as _, TailError};
 
-    use super::{Layout, NoReplicatedLayout, absent, failure};
+    use super::{Layout, NoReplicatedLayout, absent, failure, layout_absent};
 
     /// Each tail failure keeps its meaning: a cut below the tail restarts
     /// the read, a group that cannot be read names the group, and a layout
@@ -253,9 +271,24 @@ mod tests {
     /// A layout read the store refuses or fails is an error, never an
     /// absent layout.
     #[test]
+    #[ignore = "superseded: the layout is found by listing, not reading (#1514); see \
+                a_failed_layout_listing_is_not_an_absence"]
     fn a_failed_layout_read_is_not_an_absence() {
         let denied = StoreError::Config("access denied".to_owned());
         assert!(matches!(absent(Err(denied)), Err(Layout::Unreadable(_))));
         assert!(matches!(absent(Ok(Vec::new())), Err(Layout::Present)));
+    }
+
+    /// A layout listing the store refuses or fails is an error, never an
+    /// absent layout; a listing that finds it is a present one.
+    #[test]
+    fn a_failed_layout_listing_is_not_an_absence() {
+        let denied = StoreError::Config("access denied".to_owned());
+        assert!(matches!(
+            layout_absent(Err(denied)),
+            Err(Layout::Unreadable(_))
+        ));
+        assert!(matches!(layout_absent(Ok(true)), Err(Layout::Present)));
+        assert!(matches!(layout_absent(Ok(false)), Ok(())));
     }
 }
